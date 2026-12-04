@@ -10,7 +10,7 @@ interface LeadsViewProps {
 }
 
 export default function LeadsView({ companyId, onConvert }: LeadsViewProps) {
-    const { user, userRole, hasPermission } = useAuth();
+    const { user, userRole, hasPermission, canEdit } = useAuth();
     const isAdmin = checkIsAdmin(userRole) || hasPermission('*') || hasPermission('crm.admin') || hasPermission('crm.manage_all');
     const [leads, setLeads] = useState<Lead[]>([]);
     const [salesReps, setSalesReps] = useState<{ id: string; name: string; profileId?: string }[]>([]);
@@ -187,13 +187,15 @@ export default function LeadsView({ companyId, onConvert }: LeadsViewProps) {
                         </div>
                     )}
 
-                    <button
-                        onClick={() => { setActiveLead({}); setShowModal(true); }}
-                        className="flex items-center gap-2 px-4 py-2.5 bg-indigo-600 text-white rounded-xl hover:bg-indigo-700 transition-colors shadow-md shadow-indigo-600/20 text-sm font-medium"
-                    >
-                        <Plus size={18} />
-                        <span>New Lead</span>
-                    </button>
+                    {canEdit && (
+                        <button
+                            onClick={() => { setActiveLead({}); setShowModal(true); }}
+                            className="flex items-center gap-2 px-4 py-2.5 bg-indigo-600 text-white rounded-xl hover:bg-indigo-700 transition-colors shadow-md shadow-indigo-600/20 text-sm font-medium"
+                        >
+                            <Plus size={18} />
+                            <span>New Lead</span>
+                        </button>
+                    )}
                 </div>
             </div>
 
@@ -249,7 +251,14 @@ export default function LeadsView({ companyId, onConvert }: LeadsViewProps) {
                                                 {lead.status}
                                             </span>
                                             {lead.is_converted && (
-                                                <CheckCircle2 size={14} className="text-emerald-500" />
+                                                <span title="Converted to Opportunity" className="inline-flex">
+                                                    <CheckCircle2 size={14} className="text-emerald-500" />
+                                                </span>
+                                            )}
+                                            {lead.converted_opportunity_id && (
+                                                <span className="px-1.5 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-200 text-[10px] font-bold">
+                                                    Opp Linked
+                                                </span>
                                             )}
                                         </div>
                                     </td>
@@ -296,13 +305,26 @@ export default function LeadsView({ companyId, onConvert }: LeadsViewProps) {
                             <button type="button" onClick={() => setShowModal(false)} className="text-slate-400 hover:text-slate-600 text-xl font-bold">×</button>
                         </div>
 
-                        {/* Converted Banner */}
-                        {activeLead.is_converted && (
-                            <div className="px-6 py-3 bg-emerald-50 dark:bg-emerald-900/20 border-b border-emerald-100 dark:border-emerald-800/30 flex items-center gap-2">
-                                <CheckCircle2 size={16} className="text-emerald-600" />
-                                <span className="text-sm font-medium text-emerald-700 dark:text-emerald-400">
-                                    This lead has been converted to an Opportunity
-                                </span>
+                        {/* Converted / Linked Opportunity Banner */}
+                        {(activeLead.is_converted || activeLead.converted_opportunity_id) && (
+                            <div className="px-6 py-3 bg-emerald-50 dark:bg-emerald-900/20 border-b border-emerald-100 dark:border-emerald-800/30 flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-2">
+                                    <CheckCircle2 size={16} className="text-emerald-600" />
+                                    <span className="text-sm font-medium text-emerald-700 dark:text-emerald-400">
+                                        {activeLead.is_converted
+                                            ? 'This lead has been converted / linked to an Opportunity'
+                                            : 'This lead is linked to an Opportunity'}
+                                    </span>
+                                </div>
+                                {onConvert && (
+                                    <button
+                                        type="button"
+                                        onClick={() => { setShowModal(false); onConvert('OPPORTUNITIES'); }}
+                                        className="px-3 py-1 bg-white dark:bg-zinc-800 border border-emerald-200 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300 rounded-lg text-xs font-bold hover:bg-emerald-100"
+                                    >
+                                        Open Opportunities
+                                    </button>
+                                )}
                             </div>
                         )}
 
@@ -384,7 +406,7 @@ export default function LeadsView({ companyId, onConvert }: LeadsViewProps) {
                         <div className="px-6 py-4 border-t border-slate-100 dark:border-zinc-800 flex justify-between items-center bg-slate-50/50 dark:bg-zinc-800/50">
                             {/* Left: Convert Button */}
                             <div>
-                                {activeLead.id && !activeLead.is_converted && (
+                                {canEdit && activeLead.id && !activeLead.is_converted && (
                                     <button
                                         type="button"
                                         onClick={handleConvertToOpportunity}
@@ -398,15 +420,17 @@ export default function LeadsView({ companyId, onConvert }: LeadsViewProps) {
                             </div>
                             {/* Right: Save/Cancel */}
                             <div className="flex gap-3">
-                                <button
-                                    type="button"
-                                    onClick={handleSave}
-                                    disabled={saving}
-                                    className="flex items-center gap-2 px-5 py-2.5 bg-indigo-600 text-white rounded-xl hover:bg-indigo-700 transition-colors shadow-md shadow-indigo-600/20 font-medium text-sm disabled:opacity-50"
-                                >
-                                    {saving && <Loader2 size={16} className="animate-spin" />}
-                                    <span>{saving ? 'Saving...' : 'Save Lead'}</span>
-                                </button>
+                                {canEdit && (
+                                    <button
+                                        type="button"
+                                        onClick={handleSave}
+                                        disabled={saving}
+                                        className="flex items-center gap-2 px-5 py-2.5 bg-indigo-600 text-white rounded-xl hover:bg-indigo-700 transition-colors shadow-md shadow-indigo-600/20 font-medium text-sm disabled:opacity-50"
+                                    >
+                                        {saving && <Loader2 size={16} className="animate-spin" />}
+                                        <span>{saving ? 'Saving...' : 'Save Lead'}</span>
+                                    </button>
+                                )}
                             </div>
                         </div>
                     </div>

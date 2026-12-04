@@ -3,7 +3,7 @@ import {
     Edit3, Clock, Users, User, Building2, Filter, TrendingUp, AlertTriangle, Check, X, Plus, Download,
     ChevronLeft, ChevronRight, Calendar, Save, Loader2, Eye, Search, BarChart3,
     Lock, Unlock, ShieldCheck, RefreshCcw, AlertCircle, Layers, ClipboardList, MapPin,
-    Upload, ExternalLink, FileSpreadsheet, CheckCircle2, XCircle, Globe, Settings, FileText
+    Upload, ExternalLink, FileSpreadsheet, CheckCircle2, XCircle, Globe, Settings, FileText, SlidersHorizontal
 } from 'lucide-react';
 import { Employee } from '../../hrms/types';
 import { supabase } from '../../../lib/supabase';
@@ -11,6 +11,13 @@ import { AttendanceSettings } from './AttendanceSettings';
 import { AttendanceReportsSuite } from './reports/AttendanceReportsSuite';
 import { useAuth } from '../../../contexts/AuthContext';
 import { WorkflowEngine } from '../../../lib/WorkflowEngine';
+import { ApprovalDetailsDrawer, ApprovalDetailsTarget } from '../../shared/ApprovalDetailsDrawer';
+import {
+    approvalBadgeClass,
+    mapAttendanceApplicationStatus,
+    mapOvertimeApprovalStatus,
+    resolveClientWorksite,
+} from '../../shared/attendanceApprovalUtils';
 
 type SubTab = 'OVERVIEW' | 'DAILY' | 'MONTHLY' | 'MISSED_PUNCH' | 'SHIFTS' | 'DUTY_ROSTER' | 'LOCATION_MAPPING' | 'OUTDOOR_REPORT' | 'SETTINGS' | 'REPORTS';
 
@@ -288,60 +295,263 @@ export const OverviewTab: React.FC<{ employees: Employee[]; companyId: string }>
 // ═══════════════════════════════════════════════════════════════════════
 // SUB-TAB 2: DAILY ATTENDANCE
 // ═══════════════════════════════════════════════════════════════════════
+const DAILY_COLUMN_DEFS = [
+    { key: 'employeeCode', label: 'Employee Code', defaultVisible: false },
+    { key: 'department', label: 'Department', defaultVisible: false },
+    { key: 'date', label: 'Date', defaultVisible: false },
+    { key: 'worksite', label: 'Worksite', defaultVisible: true },
+    { key: 'shift', label: 'Assigned Shift', defaultVisible: true },
+    { key: 'scheduledTimes', label: 'Scheduled In / Out', defaultVisible: false },
+    { key: 'actualIn', label: 'Actual Check-in', defaultVisible: true },
+    { key: 'actualOut', label: 'Actual Check-out', defaultVisible: true },
+    { key: 'workedHours', label: 'Worked Hours', defaultVisible: true },
+    { key: 'attendanceStatus', label: 'Attendance Status', defaultVisible: true },
+    { key: 'appApproval', label: 'Attendance App Status', defaultVisible: true },
+    { key: 'otHours', label: 'OT Hours', defaultVisible: true },
+    { key: 'approvedOtHours', label: 'Approved OT Hrs', defaultVisible: false },
+    { key: 'otApproval', label: 'OT Approval Status', defaultVisible: true },
+    { key: 'approvalLevel', label: 'Current Level', defaultVisible: false },
+    { key: 'pendingApprover', label: 'Pending Approver', defaultVisible: true },
+    { key: 'remarks', label: 'Remarks', defaultVisible: false },
+] as const;
+
+type DailyColKey = typeof DAILY_COLUMN_DEFS[number]['key'];
+
 export const DailyTab: React.FC<{ employees: Employee[]; companyId: string }> = ({ employees, companyId }) => {
+    const { canEdit } = useAuth();
     const [selectedDate, setSelectedDate] = useState(todayStr());
     const [records, setRecords] = useState<any[]>([]);
     const [loading, setLoading] = useState(true);
     const [search, setSearch] = useState('');
+    const [worksiteFilter, setWorksiteFilter] = useState('ALL');
     const [dayProcessed, setDayProcessed] = useState(false);
     const [processingDay, setProcessingDay] = useState(false);
+
+    // Column Visibility Config
+    const [showColMenu, setShowColMenu] = useState(false);
+    const [visibleCols, setVisibleCols] = useState<Record<DailyColKey, boolean>>(() => {
+        try {
+            const saved = localStorage.getItem('kaa.attendance.daily.cols');
+            if (saved) return JSON.parse(saved);
+        } catch {
+            // fallback to defaults
+        }
+        const defaults: any = {};
+        DAILY_COLUMN_DEFS.forEach((c) => {
+            defaults[c.key] = c.defaultVisible;
+        });
+        return defaults;
+    });
+
+    const toggleCol = (key: DailyColKey) => {
+        setVisibleCols((prev) => {
+            const next = { ...prev, [key]: !prev[key] };
+            try {
+                localStorage.setItem('kaa.attendance.daily.cols', JSON.stringify(next));
+            } catch {
+                // ignore storage quota errors
+            }
+            return next;
+        });
+    };
 
     // Punch Modal
     const [showPunchModal, setShowPunchModal] = useState(false);
     const [punchTarget, setPunchTarget] = useState<any>(null);
-    const [punchForm, setPunchForm] = useState({ checkIn: '', checkOut: '', status: 'Present', reason: '', isOvernight: false });
+    const [punchForm, setPunchForm] = useState({ checkIn: '', checkOut: '', status: 'Present', reason: '', isOvernight: false, worksiteId: '' });
     const [saving, setSaving] = useState(false);
 
-    // Roster data for shift display
+    // Roster, Worksite, Request & Workflow data
     const [rosterMap, setRosterMap] = useState<Record<string, any>>({});
+    const [locationsList, setLocationsList] = useState<any[]>([]);
+    const [empGeofenceMap, setEmpGeofenceMap] = useState<Record<string, string>>({});
+    const [mpMap, setMpMap] = useState<Record<string, any>>({});
+    const [otMap, setOtMap] = useState<Record<string, any>>({});
+    const [workflowMap, setWorkflowMap] = useState<Record<string, any>>({});
+    const [empNameMap, setEmpNameMap] = useState<Record<string, string>>({});
+    const [drawerTarget, setDrawerTarget] = useState<ApprovalDetailsTarget | null>(null);
 
     const fetchDaily = useCallback(async () => {
         if (!companyId) return;
         setLoading(true);
-        const { data } = await supabase.from('attendance')
-            .select('*')
-            .eq('company_id', companyId)
-            .eq('date', selectedDate);
-        const recs = data || [];
-        setRecords(recs);
-        setDayProcessed(recs.length > 0 && recs.every(r => r.is_processed));
 
-        // Fetch roster for the date
-        const { data: rosterData } = await supabase.from('duty_roster')
-            .select('*, shift:org_shift_timings(name, start_time, end_time)')
-            .eq('company_id', companyId)
-            .eq('date', selectedDate);
+        const [attRes, rosterRes, locRes, geoRes, mpRes, otRes] = await Promise.all([
+            supabase.from('attendance').select('*').eq('company_id', companyId).eq('date', selectedDate),
+            supabase
+                .from('duty_roster')
+                .select('*, shift:org_shift_timings(name, start_time, end_time), worksite:locations!worksite_id(id, name)')
+                .eq('company_id', companyId)
+                .eq('date', selectedDate),
+            supabase.from('locations').select('id, name').eq('company_id', companyId).order('name'),
+            (supabase as any)
+                .from('employee_locations')
+                .select('employee_id, location_name, is_primary, is_active')
+                .eq('company_id', companyId),
+            (supabase as any)
+                .from('missed_punch_requests')
+                .select('*')
+                .eq('company_id', companyId)
+                .eq('request_date', selectedDate)
+                .order('created_at', { ascending: false }),
+            (supabase as any)
+                .from('overtime_requests')
+                .select('*')
+                .eq('company_id', companyId)
+                .eq('request_date', selectedDate)
+                .order('created_at', { ascending: false }),
+        ]);
+
+        const recs = attRes.data || [];
+        setRecords(recs);
+        setDayProcessed(recs.length > 0 && recs.every((r: any) => r.is_processed));
+        setLocationsList(locRes.data || []);
+
         const rm: Record<string, any> = {};
-        (rosterData || []).forEach(r => { rm[r.employee_id] = r; });
+        (rosterRes.data || []).forEach((r: any) => {
+            rm[r.employee_id] = r;
+        });
         setRosterMap(rm);
 
-        setLoading(false);
-    }, [companyId, selectedDate]);
+        const gm: Record<string, string> = {};
+        (geoRes.data || []).forEach((g: any) => {
+            if (g.is_active === false) return;
+            if (!gm[g.employee_id] || g.is_primary) gm[g.employee_id] = g.location_name;
+        });
+        setEmpGeofenceMap(gm);
 
-    useEffect(() => { fetchDaily(); }, [fetchDaily]);
+        const mpm: Record<string, any> = {};
+        const reqEntityIds: string[] = [];
+        (mpRes.data || []).forEach((m: any) => {
+            if (!mpm[m.employee_id]) mpm[m.employee_id] = m;
+            if (m.id) reqEntityIds.push(m.id);
+        });
+        setMpMap(mpm);
+
+        const otm: Record<string, any> = {};
+        (otRes.data || []).forEach((o: any) => {
+            if (!otm[o.employee_id]) otm[o.employee_id] = o;
+            if (o.id) reqEntityIds.push(o.id);
+        });
+        setOtMap(otm);
+
+        const wm: Record<string, any> = {};
+        if (reqEntityIds.length > 0) {
+            const { data: wfRows } = await (supabase as any)
+                .from('workflow_instances')
+                .select('*')
+                .eq('company_id', companyId)
+                .in('entity_id', reqEntityIds);
+            (wfRows || []).forEach((w: any) => {
+                wm[`${w.trigger_type}:${w.entity_id}`] = w;
+            });
+        }
+        setWorkflowMap(wm);
+
+        const names: Record<string, string> = {};
+        employees.forEach((e) => {
+            names[e.id] = e.name;
+        });
+        setEmpNameMap(names);
+
+        setLoading(false);
+    }, [companyId, selectedDate, employees]);
+
+    useEffect(() => {
+        fetchDaily();
+    }, [fetchDaily]);
+
+    const locNameById = useMemo(() => {
+        const m: Record<string, string> = {};
+        locationsList.forEach((l) => {
+            m[String(l.id)] = l.name;
+        });
+        return m;
+    }, [locationsList]);
 
     const merged = useMemo(() => {
         const filtered = search
-            ? employees.filter(e => e.name.toLowerCase().includes(search.toLowerCase()) || (e.employee_code || '').toLowerCase().includes(search.toLowerCase()))
+            ? employees.filter(
+                  (e) =>
+                      e.name.toLowerCase().includes(search.toLowerCase()) ||
+                      (e.employee_code || '').toLowerCase().includes(search.toLowerCase()) ||
+                      (e.department || '').toLowerCase().includes(search.toLowerCase())
+              )
             : employees;
-        return filtered.map(emp => {
-            const rec = records.find(r => r.employee_id === emp.id);
-            const roster = rosterMap[emp.id];
-            return { ...emp, attendance: rec || null, currentStatus: rec?.status || 'Not Marked', roster };
+
+        return filtered
+            .map((emp) => {
+                const rec = records.find((r) => r.employee_id === emp.id);
+                const roster = rosterMap[emp.id];
+                const mpReq = mpMap[emp.id] || null;
+                const otReq = otMap[emp.id] || null;
+                const mpWf = mpReq ? workflowMap[`MISSED_PUNCH:${mpReq.id}`] : null;
+                const otWf = otReq ? workflowMap[`OVERTIME_REQUEST:${otReq.id}`] : null;
+
+                const worksite = resolveClientWorksite({
+                    attWorksiteName: rec?.worksite_id ? locNameById[String(rec.worksite_id)] : null,
+                    rosterWorksiteName: roster?.worksite?.name || (roster?.worksite_id ? locNameById[String(roster.worksite_id)] : null),
+                    notes: rec?.notes,
+                    geofenceName: empGeofenceMap[emp.id],
+                    empLocationName: emp.location_id ? locNameById[String(emp.location_id)] : null,
+                });
+
+                const appApprovalStatus = mapAttendanceApplicationStatus(mpReq, mpWf);
+                const rawOtHrs = Number(rec?.ot_hours || otReq?.ot_hours || 0);
+                const approvedOtHrs =
+                    otReq?.status === 'Approved'
+                        ? Number(otReq.approved_hours ?? otReq.ot_hours ?? 0)
+                        : 0;
+                const otApprovalStatus = mapOvertimeApprovalStatus(otReq, rawOtHrs, otWf);
+
+                const activeWf = otWf?.status === 'PENDING' ? otWf : mpWf?.status === 'PENDING' ? mpWf : otWf || mpWf;
+                const currentLevelLabel = activeWf
+                    ? `L${activeWf.current_level_order || 1}/${activeWf.total_levels || 1}`
+                    : '—';
+                const pendingApprover =
+                    activeWf?.status === 'PENDING' && activeWf?.assigned_to_user_id
+                        ? empNameMap[activeWf.assigned_to_user_id] || 'Assigned Approver'
+                        : '—';
+
+                const attendanceStatus =
+                    rec?.status ||
+                    (rec?.check_in && !rec?.check_out ? 'Missing Punch' : 'Not Marked');
+
+                return {
+                    ...emp,
+                    attendance: rec || null,
+                    currentStatus: attendanceStatus,
+                    roster,
+                    worksite,
+                    mpReq,
+                    otReq,
+                    mpWf,
+                    otWf,
+                    appApprovalStatus,
+                    rawOtHrs,
+                    approvedOtHrs,
+                    otApprovalStatus,
+                    currentLevelLabel,
+                    pendingApprover,
+                };
+            })
+            .filter((row) => worksiteFilter === 'ALL' || row.worksite === worksiteFilter);
+    }, [employees, records, search, worksiteFilter, rosterMap, locNameById, empGeofenceMap, mpMap, otMap, workflowMap, empNameMap]);
+
+    const worksiteOptions = useMemo(() => {
+        const set = new Set<string>();
+        locationsList.forEach((l) => l.name && set.add(l.name));
+        records.forEach((r) => {
+            if (r.notes && r.notes.trim()) set.add(r.notes.trim());
         });
-    }, [employees, records, search, rosterMap]);
+        set.add('Not Recorded');
+        return Array.from(set).sort();
+    }, [locationsList, records]);
 
     const openPunchModal = (emp: any) => {
+        if (!canEdit) {
+            alert('View-only access: You do not have permission to edit attendance records.');
+            return;
+        }
         if (isFutureDate(selectedDate)) {
             alert('Cannot add/edit attendance for a future date.');
             return;
@@ -350,23 +560,25 @@ export const DailyTab: React.FC<{ employees: Employee[]; companyId: string }> = 
             alert('This day is processed. Unprocess the day first to edit records.');
             return;
         }
-        const isOvernight = emp.attendance?.check_in && emp.attendance?.check_out
-            ? new Date(emp.attendance.check_out).getTime() < new Date(emp.attendance.check_in).getTime() ||
-              new Date(emp.attendance.check_out).getDate() !== new Date(emp.attendance.check_in).getDate()
-            : false;
+        const isOvernight =
+            emp.attendance?.check_in && emp.attendance?.check_out
+                ? new Date(emp.attendance.check_out).getTime() < new Date(emp.attendance.check_in).getTime() ||
+                  new Date(emp.attendance.check_out).getDate() !== new Date(emp.attendance.check_in).getDate()
+                : false;
         setPunchTarget(emp);
         setPunchForm({
             checkIn: emp.attendance?.check_in ? new Date(emp.attendance.check_in).toTimeString().slice(0, 5) : '',
             checkOut: emp.attendance?.check_out ? new Date(emp.attendance.check_out).toTimeString().slice(0, 5) : '',
             status: emp.attendance?.status || 'Present',
             reason: '',
-            isOvernight
+            isOvernight,
+            worksiteId: emp.attendance?.worksite_id ? String(emp.attendance.worksite_id) : emp.roster?.worksite_id ? String(emp.roster.worksite_id) : '',
         });
         setShowPunchModal(true);
     };
 
     const handleSavePunch = async () => {
-        if (!punchTarget || !companyId) return;
+        if (!canEdit || !punchTarget || !companyId) return;
         if (isFutureDate(selectedDate)) {
             alert('Cannot save attendance for a future date.');
             return;
@@ -382,7 +594,6 @@ export const DailyTab: React.FC<{ employees: Employee[]; companyId: string }> = 
         }
         const checkOutTs = punchForm.checkOut ? new Date(`${checkOutDate}T${punchForm.checkOut}:00`).toISOString() : null;
 
-        // Validation against invalid chronology
         if (checkInTs && checkOutTs && checkOutTs < checkInTs) {
             const [outH, outM] = punchForm.checkOut.split(':').map(Number);
             let suggestion = '';
@@ -404,12 +615,11 @@ export const DailyTab: React.FC<{ employees: Employee[]; companyId: string }> = 
         }
 
         const { data: { user } } = await supabase.auth.getUser();
-
-        // Get shift_id from roster if available
         const rosterShift = rosterMap[punchTarget.id]?.shift_id || null;
+        const parsedWorksiteId = punchForm.worksiteId ? parseInt(punchForm.worksiteId, 10) : null;
 
         if (punchTarget.attendance) {
-            await supabase.from('attendance').update({
+            const { error } = await (supabase as any).from('attendance').update({
                 check_in: checkInTs,
                 check_out: checkOutTs,
                 status: punchForm.status,
@@ -418,10 +628,12 @@ export const DailyTab: React.FC<{ employees: Employee[]; companyId: string }> = 
                 edited_at: new Date().toISOString(),
                 edit_reason: punchForm.reason || 'Manual edit',
                 source: 'manual',
-                shift_id: rosterShift
+                shift_id: rosterShift,
+                worksite_id: parsedWorksiteId,
             }).eq('id', punchTarget.attendance.id);
+            if (error) alert('Error: ' + error.message);
         } else {
-            await (supabase as any).from('attendance').upsert([{
+            const { error } = await (supabase as any).from('attendance').upsert([{
                 company_id: companyId,
                 employee_id: punchTarget.id,
                 date: selectedDate,
@@ -431,8 +643,10 @@ export const DailyTab: React.FC<{ employees: Employee[]; companyId: string }> = 
                 total_hours: duration,
                 source: 'manual',
                 notes: punchForm.reason || null,
-                shift_id: rosterShift
+                shift_id: rosterShift,
+                worksite_id: parsedWorksiteId,
             }], { onConflict: 'employee_id,date' });
+            if (error) alert('Error: ' + error.message);
         }
 
         setShowPunchModal(false);
@@ -441,22 +655,27 @@ export const DailyTab: React.FC<{ employees: Employee[]; companyId: string }> = 
     };
 
     const handleMarkAllPresent = async () => {
+        if (!canEdit) return;
         if (isFutureDate(selectedDate)) {
             alert('Cannot mark attendance for a future date.');
             return;
         }
         if (!companyId || !confirm('Mark all employees as Present for ' + selectedDate + '?')) return;
-        const unmarked = employees.filter(emp => !records.find(r => r.employee_id === emp.id));
-        if (unmarked.length === 0) { alert('All employees already have records.'); return; }
+        const unmarked = employees.filter((emp) => !records.find((r) => r.employee_id === emp.id));
+        if (unmarked.length === 0) {
+            alert('All employees already have records.');
+            return;
+        }
 
-        const inserts = unmarked.map(emp => ({
+        const inserts = unmarked.map((emp) => ({
             company_id: companyId,
             employee_id: emp.id,
             date: selectedDate,
             status: 'Present',
             total_hours: 0,
             source: 'manual',
-            shift_id: rosterMap[emp.id]?.shift_id || null
+            shift_id: rosterMap[emp.id]?.shift_id || null,
+            worksite_id: rosterMap[emp.id]?.worksite_id || null,
         }));
 
         const { error } = await (supabase as any).from('attendance').upsert(inserts, { onConflict: 'employee_id,date' });
@@ -465,6 +684,7 @@ export const DailyTab: React.FC<{ employees: Employee[]; companyId: string }> = 
     };
 
     const handleProcessDay = async () => {
+        if (!canEdit) return;
         if (isFutureDate(selectedDate)) {
             alert('Cannot process a future date.');
             return;
@@ -476,10 +696,8 @@ export const DailyTab: React.FC<{ employees: Employee[]; companyId: string }> = 
         if (!confirm(`Process and lock all ${records.length} records for ${selectedDate}?`)) return;
         setProcessingDay(true);
 
-        const ids = records.map(r => r.id);
-        const { error } = await supabase.from('attendance')
-            .update({ is_processed: true })
-            .in('id', ids);
+        const ids = records.map((r) => r.id);
+        const { error } = await supabase.from('attendance').update({ is_processed: true }).in('id', ids);
 
         if (error) alert('Error processing: ' + error.message);
         else {
@@ -490,13 +708,12 @@ export const DailyTab: React.FC<{ employees: Employee[]; companyId: string }> = 
     };
 
     const handleUnprocessDay = async () => {
+        if (!canEdit) return;
         if (!confirm(`Unprocess and unlock all records for ${selectedDate}? This allows editing.`)) return;
         setProcessingDay(true);
 
-        const ids = records.map(r => r.id);
-        const { error } = await supabase.from('attendance')
-            .update({ is_processed: false })
-            .in('id', ids);
+        const ids = records.map((r) => r.id);
+        const { error } = await supabase.from('attendance').update({ is_processed: false }).in('id', ids);
 
         if (error) alert('Error: ' + error.message);
         else {
@@ -507,27 +724,61 @@ export const DailyTab: React.FC<{ employees: Employee[]; companyId: string }> = 
     };
 
     const handleExportCSV = () => {
-        const headers = ['Employee', 'Code', 'Date', 'Shift', 'Check In', 'Check Out', 'Status', 'Hours'];
-        const rows = merged.map(m => [
-            `"${m.name}"`,
-            m.employee_code || '',
-            selectedDate,
-            m.roster?.shift?.name || '-',
-            formatTime(m.attendance?.check_in),
-            formatTime(m.attendance?.check_out),
-            m.currentStatus,
-            m.attendance?.total_hours || 0
-        ].join(','));
-        const csvContent = "data:text/csv;charset=utf-8," + [headers.join(','), ...rows].join('\n');
-        const link = document.createElement("a");
-        link.setAttribute("href", encodeURI(csvContent));
-        link.setAttribute("download", `attendance_${selectedDate}.csv`);
+        const headers = [
+            'Employee Code',
+            'Employee Name',
+            'Department',
+            'Date',
+            'Worksite',
+            'Assigned Shift',
+            'Scheduled Check-in',
+            'Scheduled Check-out',
+            'Actual Check-in',
+            'Actual Check-out',
+            'Total Worked Hours',
+            'Attendance Status',
+            'Attendance Application Status',
+            'Overtime Hours',
+            'Approved Overtime Hours',
+            'Overtime Approval Status',
+            'Current Approval Level',
+            'Pending Approver',
+            'Remarks',
+        ];
+        const rows = merged.map((m) =>
+            [
+                `"${m.employee_code || ''}"`,
+                `"${m.name || ''}"`,
+                `"${m.department || ''}"`,
+                selectedDate,
+                `"${m.worksite || 'Not Recorded'}"`,
+                `"${m.roster?.shift?.name || '—'}"`,
+                m.roster?.shift?.start_time ? m.roster.shift.start_time.slice(0, 5) : '—',
+                m.roster?.shift?.end_time ? m.roster.shift.end_time.slice(0, 5) : '—',
+                formatTime(m.attendance?.check_in),
+                formatTime(m.attendance?.check_out),
+                m.attendance?.total_hours || 0,
+                `"${m.currentStatus}"`,
+                `"${m.appApprovalStatus}"`,
+                m.rawOtHrs || 0,
+                m.approvedOtHrs || 0,
+                `"${m.otApprovalStatus}"`,
+                `"${m.currentLevelLabel}"`,
+                `"${m.pendingApprover}"`,
+                `"${String(m.attendance?.edit_reason || m.attendance?.notes || '').replace(/"/g, '""')}"`,
+            ].join(',')
+        );
+        const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows].join('\n');
+        const link = document.createElement('a');
+        link.setAttribute('href', encodeURI(csvContent));
+        link.setAttribute('download', `attendance_${selectedDate}.csv`);
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
     };
 
     const selectedIsFuture = isFutureDate(selectedDate);
+    const activeColCount = 2 + DAILY_COLUMN_DEFS.filter((c) => visibleCols[c.key]).length;
 
     return (
         <div className="h-full flex flex-col">
@@ -537,11 +788,10 @@ export const DailyTab: React.FC<{ employees: Employee[]; companyId: string }> = 
                     type="date"
                     value={selectedDate}
                     max={todayStr()}
-                    onChange={e => setSelectedDate(e.target.value)}
+                    onChange={(e) => setSelectedDate(e.target.value)}
                     className="px-4 py-2.5 bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 rounded-2xl text-sm font-bold text-slate-600 dark:text-slate-300 shadow-sm outline-none focus:ring-2 focus:ring-indigo-500/20"
                 />
 
-                {/* Day status badge */}
                 {dayProcessed && (
                     <span className="px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400 flex items-center gap-1.5">
                         <ShieldCheck className="w-3.5 h-3.5" /> Processed
@@ -553,31 +803,86 @@ export const DailyTab: React.FC<{ employees: Employee[]; companyId: string }> = 
                     </span>
                 )}
 
-                <div className="relative flex-1 max-w-xs">
+                <div className="relative flex-1 min-w-[200px] max-w-xs">
                     <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
                     <input
                         type="text"
-                        placeholder="Search employee..."
+                        placeholder="Search employee or dept..."
                         value={search}
-                        onChange={e => setSearch(e.target.value)}
+                        onChange={(e) => setSearch(e.target.value)}
                         className="w-full pl-10 pr-4 py-2.5 bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 rounded-2xl text-sm outline-none focus:ring-2 focus:ring-indigo-500/20 text-slate-700 dark:text-slate-300"
                     />
                 </div>
+
+                <select
+                    value={worksiteFilter}
+                    onChange={(e) => setWorksiteFilter(e.target.value)}
+                    className="px-3.5 py-2.5 bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 rounded-2xl text-xs font-bold text-slate-600 dark:text-slate-300 shadow-sm outline-none"
+                >
+                    <option value="ALL">All Worksites</option>
+                    {worksiteOptions.map((ws) => (
+                        <option key={ws} value={ws}>{ws}</option>
+                    ))}
+                </select>
+
+                {/* Configurable Column Visibility Menu */}
+                <div className="relative">
+                    <button
+                        type="button"
+                        onClick={() => setShowColMenu((prev) => !prev)}
+                        className="px-3.5 py-2.5 bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 rounded-2xl text-xs font-bold text-slate-600 dark:text-slate-300 shadow-sm hover:border-indigo-300 flex items-center gap-1.5"
+                    >
+                        <SlidersHorizontal className="w-3.5 h-3.5 text-indigo-500" /> Columns
+                    </button>
+                    {showColMenu && (
+                        <div className="absolute right-0 mt-2 w-64 bg-white dark:bg-zinc-900 rounded-2xl border border-slate-200 dark:border-zinc-800 shadow-2xl p-3 z-40 max-h-80 overflow-y-auto">
+                            <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-100 dark:border-zinc-800">
+                                <span className="text-[11px] font-bold uppercase text-slate-400">Visible Columns</span>
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        const all: any = {};
+                                        DAILY_COLUMN_DEFS.forEach((c) => { all[c.key] = true; });
+                                        setVisibleCols(all);
+                                        localStorage.setItem('kaa.attendance.daily.cols', JSON.stringify(all));
+                                    }}
+                                    className="text-[10px] font-bold text-indigo-600 hover:underline"
+                                >
+                                    Show All
+                                </button>
+                            </div>
+                            <div className="space-y-1">
+                                {DAILY_COLUMN_DEFS.map((col) => (
+                                    <label key={col.key} className="flex items-center gap-2 px-2 py-1 rounded-lg hover:bg-slate-50 dark:hover:bg-zinc-800 cursor-pointer text-xs text-slate-700 dark:text-slate-200">
+                                        <input
+                                            type="checkbox"
+                                            checked={Boolean(visibleCols[col.key])}
+                                            onChange={() => toggleCol(col.key)}
+                                            className="rounded text-indigo-600"
+                                        />
+                                        <span>{col.label}</span>
+                                    </label>
+                                ))}
+                            </div>
+                        </div>
+                    )}
+                </div>
+
                 <div className="ml-auto flex gap-2">
                     <button onClick={handleExportCSV} className="px-4 py-2.5 bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 rounded-2xl text-sm font-bold text-slate-600 dark:text-slate-300 shadow-sm hover:border-indigo-300 hover:text-indigo-600 transition-all flex items-center gap-2">
                         <Download className="w-4 h-4" /> Export
                     </button>
-                    {!selectedIsFuture && !dayProcessed && (
+                    {canEdit && !selectedIsFuture && !dayProcessed && (
                         <button onClick={handleMarkAllPresent} className="px-4 py-2.5 bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 rounded-2xl text-sm font-bold text-slate-600 dark:text-slate-300 shadow-sm hover:border-emerald-300 hover:text-emerald-600 transition-all flex items-center gap-2">
                             <Check className="w-4 h-4" /> Mark All Present
                         </button>
                     )}
-                    {!selectedIsFuture && !dayProcessed && records.length > 0 && (
+                    {canEdit && !selectedIsFuture && !dayProcessed && records.length > 0 && (
                         <button onClick={handleProcessDay} disabled={processingDay} className="px-4 py-2.5 bg-indigo-600 text-white rounded-2xl text-sm font-bold shadow-lg shadow-indigo-500/30 hover:bg-indigo-700 transition-all flex items-center gap-2 disabled:opacity-70">
                             {processingDay ? <Loader2 className="w-4 h-4 animate-spin" /> : <Lock className="w-4 h-4" />} Process Day
                         </button>
                     )}
-                    {dayProcessed && (
+                    {canEdit && dayProcessed && (
                         <button onClick={handleUnprocessDay} disabled={processingDay} className="px-4 py-2.5 bg-amber-500 text-white rounded-2xl text-sm font-bold shadow-lg shadow-amber-500/30 hover:bg-amber-600 transition-all flex items-center gap-2 disabled:opacity-70">
                             {processingDay ? <Loader2 className="w-4 h-4 animate-spin" /> : <Unlock className="w-4 h-4" />} Unprocess
                         </button>
@@ -587,25 +892,42 @@ export const DailyTab: React.FC<{ employees: Employee[]; companyId: string }> = 
 
             {/* Table */}
             <div className="flex-1 bg-white/70 dark:bg-zinc-900/70 backdrop-blur-xl rounded-[2rem] border border-white/60 dark:border-zinc-800 shadow-xl overflow-hidden flex flex-col">
-                <div className="flex-1 overflow-y-auto">
+                <div className="flex-1 overflow-auto">
                     <table className="w-full text-left">
                         <thead className="bg-slate-50/80 dark:bg-zinc-800/80 sticky top-0 backdrop-blur-sm z-10 border-b border-slate-200/60 dark:border-zinc-700">
                             <tr>
-                                <th className="px-6 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider">Employee</th>
-                                <th className="px-4 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider">Shift</th>
-                                <th className="px-4 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider">Check In</th>
-                                <th className="px-4 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider">Check Out</th>
-                                <th className="px-4 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider">Duration</th>
-                                <th className="px-4 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider">Status</th>
-                                <th className="px-4 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider text-right">Actions</th>
+                                {visibleCols.employeeCode && <th className="px-3 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider whitespace-nowrap">Code</th>}
+                                <th className="px-5 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider whitespace-nowrap">Employee</th>
+                                {visibleCols.department && <th className="px-3 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider whitespace-nowrap">Department</th>}
+                                {visibleCols.date && <th className="px-3 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider whitespace-nowrap">Date</th>}
+                                {visibleCols.worksite && <th className="px-3 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider whitespace-nowrap">Worksite</th>}
+                                {visibleCols.shift && <th className="px-3 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider whitespace-nowrap">Shift</th>}
+                                {visibleCols.scheduledTimes && <th className="px-3 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider whitespace-nowrap">Scheduled</th>}
+                                {visibleCols.actualIn && <th className="px-3 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider whitespace-nowrap">Actual In</th>}
+                                {visibleCols.actualOut && <th className="px-3 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider whitespace-nowrap">Actual Out</th>}
+                                {visibleCols.workedHours && <th className="px-3 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider whitespace-nowrap">Hours</th>}
+                                {visibleCols.attendanceStatus && <th className="px-3 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider whitespace-nowrap">Attendance Status</th>}
+                                {visibleCols.appApproval && <th className="px-3 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider whitespace-nowrap">App Approval</th>}
+                                {visibleCols.otHours && <th className="px-3 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider whitespace-nowrap">OT Hrs</th>}
+                                {visibleCols.approvedOtHours && <th className="px-3 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider whitespace-nowrap">Approved OT</th>}
+                                {visibleCols.otApproval && <th className="px-3 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider whitespace-nowrap">OT Approval</th>}
+                                {visibleCols.approvalLevel && <th className="px-3 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider whitespace-nowrap">Level</th>}
+                                {visibleCols.pendingApprover && <th className="px-3 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider whitespace-nowrap">Pending Approver</th>}
+                                {visibleCols.remarks && <th className="px-3 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider whitespace-nowrap">Remarks</th>}
+                                <th className="px-4 py-4 text-[10px] font-bold text-slate-400 uppercase tracking-wider text-right whitespace-nowrap">Actions</th>
                             </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100/50 dark:divide-zinc-800/50">
                             {loading ? (
-                                <tr><td colSpan={7} className="text-center py-10"><Loader2 className="w-5 h-5 mx-auto animate-spin text-slate-400" /></td></tr>
-                            ) : merged.map(emp => (
+                                <tr><td colSpan={activeColCount} className="text-center py-10"><Loader2 className="w-5 h-5 mx-auto animate-spin text-slate-400" /></td></tr>
+                            ) : merged.length === 0 ? (
+                                <tr><td colSpan={activeColCount} className="text-center py-10 text-xs text-slate-400">No matching employee attendance records.</td></tr>
+                            ) : merged.map((emp) => (
                                 <tr key={emp.id} className="hover:bg-indigo-50/30 dark:hover:bg-indigo-900/10 transition-colors">
-                                    <td className="px-6 py-3">
+                                    {visibleCols.employeeCode && (
+                                        <td className="px-3 py-3 text-xs font-mono text-slate-500 whitespace-nowrap">{emp.employee_code || '—'}</td>
+                                    )}
+                                    <td className="px-5 py-3 whitespace-nowrap">
                                         <div className="flex items-center gap-3">
                                             <div className="w-8 h-8 rounded-full bg-slate-200 dark:bg-zinc-700 flex items-center justify-center text-xs font-bold text-slate-600 dark:text-slate-300 ring-2 ring-white dark:ring-zinc-800 overflow-hidden">
                                                 {emp.avatar && !emp.avatar.includes('ui-avatars') ?
@@ -614,65 +936,169 @@ export const DailyTab: React.FC<{ employees: Employee[]; companyId: string }> = 
                                             </div>
                                             <div>
                                                 <span className="text-sm font-bold text-slate-700 dark:text-slate-200">{emp.name}</span>
-                                                <p className="text-[10px] text-slate-400">{emp.employee_code || ''}</p>
+                                                <p className="text-[10px] text-slate-400">{emp.employee_code || ''} {emp.department ? `• ${emp.department}` : ''}</p>
                                             </div>
                                         </div>
                                     </td>
-                                    <td className="px-4 py-3">
-                                        {emp.roster?.shift ? (
-                                            <span className="text-xs font-bold text-violet-600 dark:text-violet-400 bg-violet-50 dark:bg-violet-900/20 px-2 py-1 rounded-lg">
-                                                {emp.roster.shift.name}
+                                    {visibleCols.department && (
+                                        <td className="px-3 py-3 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">{emp.department || '—'}</td>
+                                    )}
+                                    {visibleCols.date && (
+                                        <td className="px-3 py-3 text-xs font-mono text-slate-500 whitespace-nowrap">{selectedDate}</td>
+                                    )}
+                                    {visibleCols.worksite && (
+                                        <td className="px-3 py-3 whitespace-nowrap">
+                                            <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-semibold ${
+                                                emp.worksite === 'Not Recorded'
+                                                    ? 'bg-slate-100 text-slate-400 dark:bg-zinc-800 dark:text-zinc-500'
+                                                    : 'bg-amber-50 text-amber-700 border border-amber-200/60 dark:bg-amber-900/20 dark:text-amber-300 dark:border-amber-800/40'
+                                            }`}>
+                                                <MapPin className="w-3 h-3 shrink-0" />
+                                                {emp.worksite}
                                             </span>
-                                        ) : <span className="text-xs text-slate-400">—</span>}
-                                    </td>
-                                    <td className="px-4 py-3 text-sm font-mono text-slate-600 dark:text-slate-400">
-                                        <div className="flex items-center gap-1 group relative">
-                                            {formatTime(emp.attendance?.check_in)}
-                                            {emp.attendance?.check_in_location && 
-                                                <span title={`Location: ${emp.attendance.check_in_location}`} className="cursor-pointer">
-                                                    <MapPin className="w-3 h-3 text-indigo-500" />
+                                        </td>
+                                    )}
+                                    {visibleCols.shift && (
+                                        <td className="px-3 py-3 whitespace-nowrap">
+                                            {emp.roster?.shift ? (
+                                                <span className="text-xs font-bold text-violet-600 dark:text-violet-400 bg-violet-50 dark:bg-violet-900/20 px-2 py-1 rounded-lg">
+                                                    {emp.roster.shift.name}
                                                 </span>
-                                            }
-                                        </div>
-                                        {emp.attendance?.notes && (
-                                            <div className="flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-400 font-sans mt-0.5" title={`Site / Note: ${emp.attendance.notes}`}>
-                                                <span className="truncate max-w-[140px] font-medium bg-amber-50 dark:bg-amber-900/20 px-1.5 py-0.5 rounded border border-amber-200/60 dark:border-amber-800/40 inline-flex items-center gap-1">
-                                                    <MapPin className="w-3 h-3 text-amber-500 shrink-0" />
-                                                    <span className="truncate">{emp.attendance.notes}</span>
-                                                </span>
+                                            ) : <span className="text-xs text-slate-400">—</span>}
+                                        </td>
+                                    )}
+                                    {visibleCols.scheduledTimes && (
+                                        <td className="px-3 py-3 text-xs font-mono text-slate-500 whitespace-nowrap">
+                                            {emp.roster?.shift ? `${emp.roster.shift.start_time?.slice(0, 5)} - ${emp.roster.shift.end_time?.slice(0, 5)}` : '—'}
+                                        </td>
+                                    )}
+                                    {visibleCols.actualIn && (
+                                        <td className="px-3 py-3 text-xs font-mono text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                                            <div className="flex items-center gap-1">
+                                                {formatTime(emp.attendance?.check_in)}
+                                                {emp.attendance?.check_in_location && (
+                                                    <span title={`Location: ${emp.attendance.check_in_location}`}><MapPin className="w-3 h-3 text-indigo-500" /></span>
+                                                )}
                                             </div>
-                                        )}
-                                    </td>
-                                    <td className="px-4 py-3 text-sm font-mono text-slate-600 dark:text-slate-400">
-                                        <div className="flex items-center gap-1 group relative">
-                                            {formatTime(emp.attendance?.check_out)}
-                                            {emp.attendance?.check_out_location && 
-                                                <span title={`Location: ${emp.attendance.check_out_location}`} className="cursor-pointer">
-                                                    <MapPin className="w-3 h-3 text-indigo-500" />
+                                        </td>
+                                    )}
+                                    {visibleCols.actualOut && (
+                                        <td className="px-3 py-3 text-xs font-mono text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                                            <div className="flex items-center gap-1">
+                                                {formatTime(emp.attendance?.check_out)}
+                                                {emp.attendance?.check_out_location && (
+                                                    <span title={`Location: ${emp.attendance.check_out_location}`}><MapPin className="w-3 h-3 text-indigo-500" /></span>
+                                                )}
+                                            </div>
+                                        </td>
+                                    )}
+                                    {visibleCols.workedHours && (
+                                        <td className="px-3 py-3 text-xs font-bold text-slate-800 dark:text-white whitespace-nowrap">
+                                            {emp.attendance?.total_hours ? `${emp.attendance.total_hours}h` : '—'}
+                                        </td>
+                                    )}
+                                    {visibleCols.attendanceStatus && (
+                                        <td className="px-3 py-3 whitespace-nowrap">
+                                            <span className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border ${statusColor(emp.currentStatus)}`}>
+                                                {emp.currentStatus}
+                                            </span>
+                                        </td>
+                                    )}
+                                    {visibleCols.appApproval && (
+                                        <td className="px-3 py-3 whitespace-nowrap">
+                                            {emp.mpReq ? (
+                                                <button
+                                                    type="button"
+                                                    onClick={() =>
+                                                        setDrawerTarget({
+                                                            entityType: 'MISSED_PUNCH',
+                                                            entityId: emp.mpReq.id,
+                                                            employeeId: emp.id,
+                                                            employeeName: emp.name,
+                                                            employeeCode: emp.employee_code,
+                                                            requestDate: selectedDate,
+                                                            rawEntity: emp.mpReq,
+                                                        })
+                                                    }
+                                                    className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border hover:opacity-80 transition-opacity cursor-pointer ${approvalBadgeClass(emp.appApprovalStatus)}`}
+                                                    title="Click to view application & workflow details"
+                                                >
+                                                    {emp.appApprovalStatus}
+                                                </button>
+                                            ) : (
+                                                <span className="px-2 py-0.5 rounded-lg text-[10px] font-semibold bg-slate-50 text-slate-400 border border-slate-200 dark:bg-zinc-800/40 dark:border-zinc-800">
+                                                    Not Applicable
                                                 </span>
-                                            }
-                                        </div>
-                                    </td>
-                                    <td className="px-4 py-3 text-sm font-bold text-slate-800 dark:text-white">{emp.attendance?.total_hours ? `${emp.attendance.total_hours}h` : '-'}</td>
-                                    <td className="px-4 py-3">
-                                        <span className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border ${statusColor(emp.currentStatus)}`}>
-                                            {emp.currentStatus}
-                                        </span>
-                                    </td>
-                                    <td className="px-4 py-3 text-right">
-                                        <button
-                                            onClick={() => openPunchModal(emp)}
-                                            disabled={selectedIsFuture}
-                                            className={`p-2 rounded-xl transition-all ${emp.attendance?.is_processed
-                                                ? 'text-slate-300 dark:text-zinc-600 cursor-not-allowed'
-                                                : selectedIsFuture
+                                            )}
+                                        </td>
+                                    )}
+                                    {visibleCols.otHours && (
+                                        <td className="px-3 py-3 text-xs font-mono font-bold text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                                            {emp.rawOtHrs > 0 ? `${emp.rawOtHrs}h` : '—'}
+                                        </td>
+                                    )}
+                                    {visibleCols.approvedOtHours && (
+                                        <td className="px-3 py-3 text-xs font-mono font-bold text-emerald-600 whitespace-nowrap">
+                                            {emp.approvedOtHrs > 0 ? `${emp.approvedOtHrs}h` : '—'}
+                                        </td>
+                                    )}
+                                    {visibleCols.otApproval && (
+                                        <td className="px-3 py-3 whitespace-nowrap">
+                                            {emp.otReq ? (
+                                                <button
+                                                    type="button"
+                                                    onClick={() =>
+                                                        setDrawerTarget({
+                                                            entityType: 'OVERTIME_REQUEST',
+                                                            entityId: emp.otReq.id,
+                                                            employeeId: emp.id,
+                                                            employeeName: emp.name,
+                                                            employeeCode: emp.employee_code,
+                                                            requestDate: selectedDate,
+                                                            rawEntity: emp.otReq,
+                                                        })
+                                                    }
+                                                    className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border hover:opacity-80 transition-opacity cursor-pointer ${approvalBadgeClass(emp.otApprovalStatus)}`}
+                                                    title="Click to view overtime workflow details"
+                                                >
+                                                    {emp.otApprovalStatus}
+                                                </button>
+                                            ) : (
+                                                <span className={`px-2 py-0.5 rounded-lg text-[10px] font-semibold border ${approvalBadgeClass(emp.otApprovalStatus)}`}>
+                                                    {emp.otApprovalStatus}
+                                                </span>
+                                            )}
+                                        </td>
+                                    )}
+                                    {visibleCols.approvalLevel && (
+                                        <td className="px-3 py-3 text-xs font-bold text-indigo-600 dark:text-indigo-400 whitespace-nowrap">{emp.currentLevelLabel}</td>
+                                    )}
+                                    {visibleCols.pendingApprover && (
+                                        <td className="px-3 py-3 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">{emp.pendingApprover}</td>
+                                    )}
+                                    {visibleCols.remarks && (
+                                        <td className="px-3 py-3 text-xs text-slate-500 max-w-[160px] truncate" title={emp.attendance?.edit_reason || emp.attendance?.notes || ''}>
+                                            {emp.attendance?.edit_reason || emp.attendance?.notes || '—'}
+                                        </td>
+                                    )}
+                                    <td className="px-4 py-3 text-right whitespace-nowrap">
+                                        {canEdit ? (
+                                            <button
+                                                onClick={() => openPunchModal(emp)}
+                                                disabled={selectedIsFuture}
+                                                className={`p-2 rounded-xl transition-all ${emp.attendance?.is_processed
                                                     ? 'text-slate-300 dark:text-zinc-600 cursor-not-allowed'
-                                                    : 'text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-900/20'
-                                                }`}
-                                            title={emp.attendance?.is_processed ? 'Day processed — locked' : emp.attendance ? 'Edit Punch' : 'Add Punch'}
-                                        >
-                                            {emp.attendance?.is_processed ? <Lock className="w-4 h-4" /> : emp.attendance ? <Edit3 className="w-4 h-4" /> : <Plus className="w-4 h-4" />}
-                                        </button>
+                                                    : selectedIsFuture
+                                                        ? 'text-slate-300 dark:text-zinc-600 cursor-not-allowed'
+                                                        : 'text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-900/20'
+                                                    }`}
+                                                title={emp.attendance?.is_processed ? 'Day processed — locked' : emp.attendance ? 'Edit Punch' : 'Add Punch'}
+                                            >
+                                                {emp.attendance?.is_processed ? <Lock className="w-4 h-4" /> : emp.attendance ? <Edit3 className="w-4 h-4" /> : <Plus className="w-4 h-4" />}
+                                            </button>
+                                        ) : (
+                                            <span className="text-[10px] font-bold text-slate-400 px-2">View Only</span>
+                                        )}
                                     </td>
                                 </tr>
                             ))}
@@ -680,6 +1106,12 @@ export const DailyTab: React.FC<{ employees: Employee[]; companyId: string }> = 
                     </table>
                 </div>
             </div>
+
+            <ApprovalDetailsDrawer
+                target={drawerTarget}
+                companyId={companyId}
+                onClose={() => setDrawerTarget(null)}
+            />
 
             {/* Add/Edit Punch Modal */}
             {showPunchModal && punchTarget && (
@@ -715,7 +1147,6 @@ export const DailyTab: React.FC<{ employees: Employee[]; companyId: string }> = 
                                 </div>
                             </div>
 
-                            {/* Chronology Warning & 1-Click Fix */}
                             {punchForm.checkIn && punchForm.checkOut && !punchForm.isOvernight && punchForm.checkOut < punchForm.checkIn && (
                                 <div className="p-3.5 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-xl flex flex-col gap-2 text-xs text-amber-900 dark:text-amber-200">
                                     <div className="flex items-center gap-1.5 font-bold text-amber-700 dark:text-amber-400">
@@ -750,15 +1181,27 @@ export const DailyTab: React.FC<{ employees: Employee[]; companyId: string }> = 
                                 </div>
                             )}
 
-                            <div className="space-y-2">
-                                <label className="text-xs font-bold text-slate-500 uppercase tracking-wider">Status</label>
-                                <select value={punchForm.status} onChange={e => setPunchForm({ ...punchForm, status: e.target.value })}
-                                    className="w-full p-3 bg-slate-50 dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 rounded-xl text-sm focus:ring-2 focus:ring-indigo-500/20 outline-none text-slate-900 dark:text-white">
-                                    <option value="Present">Present</option>
-                                    <option value="Absent">Absent</option>
-                                    <option value="Half Day">Half Day</option>
-                                    <option value="On Leave">On Leave</option>
-                                </select>
+                            <div className="grid grid-cols-2 gap-4">
+                                <div className="space-y-2">
+                                    <label className="text-xs font-bold text-slate-500 uppercase tracking-wider">Status</label>
+                                    <select value={punchForm.status} onChange={e => setPunchForm({ ...punchForm, status: e.target.value })}
+                                        className="w-full p-3 bg-slate-50 dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 rounded-xl text-sm focus:ring-2 focus:ring-indigo-500/20 outline-none text-slate-900 dark:text-white">
+                                        <option value="Present">Present</option>
+                                        <option value="Absent">Absent</option>
+                                        <option value="Half Day">Half Day</option>
+                                        <option value="On Leave">On Leave</option>
+                                    </select>
+                                </div>
+                                <div className="space-y-2">
+                                    <label className="text-xs font-bold text-slate-500 uppercase tracking-wider">Worksite</label>
+                                    <select value={punchForm.worksiteId} onChange={e => setPunchForm({ ...punchForm, worksiteId: e.target.value })}
+                                        className="w-full p-3 bg-slate-50 dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 rounded-xl text-sm focus:ring-2 focus:ring-indigo-500/20 outline-none text-slate-900 dark:text-white">
+                                        <option value="">Default / Unspecified</option>
+                                        {locationsList.map(l => (
+                                            <option key={l.id} value={l.id}>{l.name}</option>
+                                        ))}
+                                    </select>
+                                </div>
                             </div>
                             {punchTarget.attendance && (
                                 <div className="space-y-2">
@@ -803,6 +1246,13 @@ export const MonthlyTab: React.FC<{ employees: Employee[]; companyId: string; co
     const [editForm, setEditForm] = useState({ checkIn: '', checkOut: '', status: 'Present', reason: '', isOvernight: false });
     const [saving, setSaving] = useState(false);
 
+    // Separated Approval Visibility State
+    const [mpByDate, setMpByDate] = useState<Record<string, any>>({});
+    const [otByDate, setOtByDate] = useState<Record<string, any>>({});
+    const [wfByEntityId, setWfByEntityId] = useState<Record<string, any>>({});
+    const [empLocName, setEmpLocName] = useState<string>('Not Recorded');
+    const [monthlyDrawerTarget, setMonthlyDrawerTarget] = useState<ApprovalDetailsTarget | null>(null);
+
     const fetchMonth = useCallback(async () => {
         if (!companyId || !selectedEmpId) return;
         setLoading(true);
@@ -811,38 +1261,95 @@ export const MonthlyTab: React.FC<{ employees: Employee[]; companyId: string; co
         const lastDay = new Date(year, month, 0).getDate();
         const endDate = `${currentMonth}-${String(lastDay).padStart(2, '0')}`;
 
-        const { data } = await supabase.from('attendance')
-            .select('*')
-            .eq('company_id', companyId)
-            .eq('employee_id', selectedEmpId)
-            .gte('date', startDate)
-            .lte('date', endDate)
-            .order('date');
-        setRecords(data || []);
+        const [attRes, periodRes, rosterRes, mpRes, otRes, empGeoRes] = await Promise.all([
+            supabase
+                .from('attendance')
+                .select('*')
+                .eq('company_id', companyId)
+                .eq('employee_id', selectedEmpId)
+                .gte('date', startDate)
+                .lte('date', endDate)
+                .order('date'),
+            supabase
+                .from('attendance_periods')
+                .select('*')
+                .eq('company_id', companyId)
+                .lte('start_date', endDate)
+                .gte('end_date', startDate)
+                .maybeSingle(),
+            supabase
+                .from('duty_roster')
+                .select('date, shift:org_shift_timings(name, weekly_off_days), worksite:locations!worksite_id(name)')
+                .eq('company_id', companyId)
+                .eq('employee_id', selectedEmpId)
+                .gte('date', startDate)
+                .lte('date', endDate),
+            (supabase as any)
+                .from('missed_punch_requests')
+                .select('*')
+                .eq('company_id', companyId)
+                .eq('employee_id', selectedEmpId)
+                .gte('request_date', startDate)
+                .lte('request_date', endDate)
+                .order('created_at', { ascending: false }),
+            (supabase as any)
+                .from('overtime_requests')
+                .select('*')
+                .eq('company_id', companyId)
+                .eq('employee_id', selectedEmpId)
+                .gte('request_date', startDate)
+                .lte('request_date', endDate)
+                .order('created_at', { ascending: false }),
+            (supabase as any)
+                .from('employee_locations')
+                .select('location_name, is_primary, is_active')
+                .eq('employee_id', selectedEmpId)
+                .limit(5),
+        ]);
 
-        // Check attendance period
-        const { data: periodData } = await supabase.from('attendance_periods')
-            .select('*')
-            .eq('company_id', companyId)
-            .lte('start_date', endDate)
-            .gte('end_date', startDate)
-            .maybeSingle();
-        setPeriod(periodData);
+        setRecords(attRes.data || []);
+        setPeriod(periodRes.data);
 
-        // Fetch shift-level off days for the selected employee's assigned shift
-        const { data: rosterData } = await supabase.from('duty_roster')
-            .select('shift:org_shift_timings(weekly_off_days)')
-            .eq('company_id', companyId)
-            .eq('employee_id', selectedEmpId)
-            .gte('date', startDate)
-            .lte('date', endDate)
-            .limit(1);
-        if (rosterData && rosterData.length > 0 && (rosterData[0] as any)?.shift?.weekly_off_days) {
+        const rosterData = rosterRes.data || [];
+        if (rosterData.length > 0 && (rosterData[0] as any)?.shift?.weekly_off_days) {
             const shiftOff = (rosterData[0] as any).shift.weekly_off_days.split(',').map(Number).filter((n: number) => !isNaN(n));
             setEffectiveOffDays(shiftOff);
         } else {
             setEffectiveOffDays(companyOffDays);
         }
+
+        const mpm: Record<string, any> = {};
+        const entityIds: string[] = [];
+        (mpRes.data || []).forEach((m: any) => {
+            if (!mpm[m.request_date]) mpm[m.request_date] = m;
+            if (m.id) entityIds.push(m.id);
+        });
+        setMpByDate(mpm);
+
+        const otm: Record<string, any> = {};
+        (otRes.data || []).forEach((o: any) => {
+            if (!otm[o.request_date]) otm[o.request_date] = o;
+            if (o.id) entityIds.push(o.id);
+        });
+        setOtByDate(otm);
+
+        if (entityIds.length > 0) {
+            const { data: wfRows } = await (supabase as any)
+                .from('workflow_instances')
+                .select('*')
+                .eq('company_id', companyId)
+                .in('entity_id', entityIds);
+            const wfm: Record<string, any> = {};
+            (wfRows || []).forEach((w: any) => {
+                wfm[w.entity_id] = w;
+            });
+            setWfByEntityId(wfm);
+        } else {
+            setWfByEntityId({});
+        }
+
+        const primaryGeo = (empGeoRes.data || []).find((g: any) => g.is_active !== false && g.is_primary) || (empGeoRes.data || []).find((g: any) => g.is_active !== false);
+        setEmpLocName(primaryGeo?.location_name || 'Not Recorded');
 
         setLoading(false);
     }, [companyId, selectedEmpId, currentMonth, companyOffDays]);
@@ -1326,9 +1833,113 @@ export const MonthlyTab: React.FC<{ employees: Employee[]; companyId: string; co
                                 </div>
                             ))}
                         </div>
+
+                        {/* Separated Approval Status Breakdown Table for Monthly Attendance */}
+                        <div className="mt-6 pt-5 border-t border-slate-100 dark:border-zinc-800">
+                            <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-3">
+                                Monthly Daily Approval & Overtime Status ({monthName})
+                            </h4>
+                            <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-zinc-800">
+                                <table className="w-full text-left text-xs">
+                                    <thead className="bg-slate-50 dark:bg-zinc-800 text-[10px] uppercase text-slate-400">
+                                        <tr>
+                                            <th className="px-3 py-2.5">Date</th>
+                                            <th className="px-3 py-2.5">Worksite</th>
+                                            <th className="px-3 py-2.5">In / Out</th>
+                                            <th className="px-3 py-2.5">Worked Hrs</th>
+                                            <th className="px-3 py-2.5">Attendance Status</th>
+                                            <th className="px-3 py-2.5">Application Approval</th>
+                                            <th className="px-3 py-2.5">OT Hrs</th>
+                                            <th className="px-3 py-2.5">Approved OT</th>
+                                            <th className="px-3 py-2.5">OT Approval</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
+                                        {calendarData.days.map((dayData) => {
+                                            const dateStr = `${currentMonth}-${String(dayData.day).padStart(2, '0')}`;
+                                            const rec = dayData.record;
+                                            const mpReq = mpByDate[dateStr];
+                                            const otReq = otByDate[dateStr];
+                                            if (!rec && !mpReq && !otReq) return null;
+
+                                            const st = rec?.status || (dayData.isOffDay ? 'Weekend' : 'Not Marked');
+                                            const appSt = mapAttendanceApplicationStatus(mpReq, mpReq ? wfByEntityId[mpReq.id] : null);
+                                            const rawOt = Number(rec?.ot_hours || otReq?.ot_hours || 0);
+                                            const appOt = otReq?.status === 'Approved' ? Number(otReq.approved_hours ?? otReq.ot_hours ?? 0) : 0;
+                                            const otSt = mapOvertimeApprovalStatus(otReq, rawOt, otReq ? wfByEntityId[otReq.id] : null);
+                                            const worksite = resolveClientWorksite({ notes: rec?.notes, geofenceName: empLocName });
+
+                                            return (
+                                                <tr key={dateStr} className="hover:bg-slate-50/70 dark:hover:bg-zinc-800/40">
+                                                    <td className="px-3 py-2 font-mono font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap">{dateStr}</td>
+                                                    <td className="px-3 py-2 text-slate-600 dark:text-slate-300 whitespace-nowrap">{worksite}</td>
+                                                    <td className="px-3 py-2 font-mono text-slate-500 whitespace-nowrap">
+                                                        {formatTime(rec?.check_in || null)} - {formatTime(rec?.check_out || null)}
+                                                    </td>
+                                                    <td className="px-3 py-2 font-bold text-slate-800 dark:text-white">{rec?.total_hours ? `${rec.total_hours}h` : '—'}</td>
+                                                    <td className="px-3 py-2 whitespace-nowrap">
+                                                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${statusColor(st)}`}>{st}</span>
+                                                    </td>
+                                                    <td className="px-3 py-2 whitespace-nowrap">
+                                                        {mpReq ? (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => setMonthlyDrawerTarget({
+                                                                    entityType: 'MISSED_PUNCH',
+                                                                    entityId: mpReq.id,
+                                                                    employeeId: selectedEmpId,
+                                                                    employeeName: selectedEmp?.name,
+                                                                    employeeCode: selectedEmp?.employee_code,
+                                                                    requestDate: dateStr,
+                                                                    rawEntity: mpReq,
+                                                                })}
+                                                                className={`px-2 py-0.5 rounded text-[10px] font-bold border hover:opacity-80 cursor-pointer ${approvalBadgeClass(appSt)}`}
+                                                            >
+                                                                {appSt}
+                                                            </button>
+                                                        ) : (
+                                                            <span className="text-slate-400">Not Applicable</span>
+                                                        )}
+                                                    </td>
+                                                    <td className="px-3 py-2 font-mono">{rawOt > 0 ? `${rawOt}h` : '—'}</td>
+                                                    <td className="px-3 py-2 font-mono font-bold text-emerald-600">{appOt > 0 ? `${appOt}h` : '—'}</td>
+                                                    <td className="px-3 py-2 whitespace-nowrap">
+                                                        {otReq ? (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => setMonthlyDrawerTarget({
+                                                                    entityType: 'OVERTIME_REQUEST',
+                                                                    entityId: otReq.id,
+                                                                    employeeId: selectedEmpId,
+                                                                    employeeName: selectedEmp?.name,
+                                                                    employeeCode: selectedEmp?.employee_code,
+                                                                    requestDate: dateStr,
+                                                                    rawEntity: otReq,
+                                                                })}
+                                                                className={`px-2 py-0.5 rounded text-[10px] font-bold border hover:opacity-80 cursor-pointer ${approvalBadgeClass(otSt)}`}
+                                                            >
+                                                                {otSt}
+                                                            </button>
+                                                        ) : (
+                                                            <span className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${approvalBadgeClass(otSt)}`}>{otSt}</span>
+                                                        )}
+                                                    </td>
+                                                </tr>
+                                            );
+                                        })}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
                     </div>
                 )}
             </div>
+
+            <ApprovalDetailsDrawer
+                target={monthlyDrawerTarget}
+                companyId={companyId}
+                onClose={() => setMonthlyDrawerTarget(null)}
+            />
 
             {/* Edit Day Modal */}
             {editDay !== null && (
@@ -1527,6 +2138,7 @@ export const DutyRosterTab: React.FC<{ employees: Employee[]; companyId: string;
     });
 
     const [shifts, setShifts] = useState<any[]>([]);
+    const [locations, setLocations] = useState<any[]>([]);
     const [roster, setRoster] = useState<any[]>([]);
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
@@ -1534,6 +2146,7 @@ export const DutyRosterTab: React.FC<{ employees: Employee[]; companyId: string;
     // Bulk assign modal
     const [showBulkModal, setShowBulkModal] = useState(false);
     const [bulkShiftId, setBulkShiftId] = useState('');
+    const [bulkWorksiteId, setBulkWorksiteId] = useState('');
     const [bulkFromDate, setBulkFromDate] = useState('');
     const [bulkToDate, setBulkToDate] = useState('');
     const [bulkTargetType, setBulkTargetType] = useState<'ALL' | 'SPECIFIC' | 'DEPARTMENT' | 'MULTIPLE'>('ALL');
@@ -1583,17 +2196,19 @@ export const DutyRosterTab: React.FC<{ employees: Employee[]; companyId: string;
         if (!companyId) return;
         setLoading(true);
 
-        const [shiftRes, rosterRes] = await Promise.all([
+        const [shiftRes, rosterRes, locRes] = await Promise.all([
             supabase.from('org_shift_timings').select('*').eq('company_id', companyId).order('name'),
             supabase.from('duty_roster')
                 .select('*, shift:org_shift_timings(id, name, code)')
                 .eq('company_id', companyId)
                 .gte('date', weekDates[0])
-                .lte('date', weekDates[6])
+                .lte('date', weekDates[6]),
+            supabase.from('locations').select('id, name').eq('company_id', companyId).order('name')
         ]);
 
         setShifts(shiftRes.data || []);
         setRoster(rosterRes.data || []);
+        setLocations(locRes.data || []);
         setLoading(false);
     }, [companyId, weekDates]);
 
@@ -1666,6 +2281,7 @@ export const DutyRosterTab: React.FC<{ employees: Employee[]; companyId: string;
                 company_id: companyId,
                 employee_id: emp.id,
                 shift_id: parseInt(bulkShiftId),
+                worksite_id: bulkWorksiteId ? parseInt(bulkWorksiteId, 10) : null,
                 date
             }))
         );
@@ -1937,6 +2553,21 @@ export const DutyRosterTab: React.FC<{ employees: Employee[]; companyId: string;
                                         <option key={s.id} value={s.id}>
                                             {s.name} ({s.start_time?.slice(0, 5)} – {s.end_time?.slice(0, 5)}) {(s.is_overnight || s.shift_type === 'NIGHT' || s.start_time > s.end_time) ? '🌙 (Night)' : '☀️ (Day)'}
                                         </option>
+                                    ))}
+                                </select>
+                            </div>
+
+                            {/* Optional Worksite Selector */}
+                            <div className="space-y-1.5">
+                                <label className="text-xs font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wider">Assigned Worksite (Optional)</label>
+                                <select
+                                    value={bulkWorksiteId}
+                                    onChange={e => setBulkWorksiteId(e.target.value)}
+                                    className="w-full p-3 bg-slate-50 dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 rounded-xl text-sm outline-none text-slate-900 dark:text-white font-medium focus:ring-2 focus:ring-indigo-500"
+                                >
+                                    <option value="">Default / Employee Location</option>
+                                    {locations.map(loc => (
+                                        <option key={loc.id} value={loc.id}>{loc.name}</option>
                                     ))}
                                 </select>
                             </div>
@@ -3207,16 +3838,18 @@ export const OutdoorReportTab: React.FC<{ employees: Employee[]; companyId: stri
 // SUB-TAB: MISSED PUNCH APPLICATIONS (HRMS ONLY)
 // ═══════════════════════════════════════════════════════════════════════
 export const MissedPunchTab: React.FC<{ employees: Employee[]; companyId: string }> = ({ employees, companyId }) => {
+    const { canEdit } = useAuth();
     const [requests, setRequests] = useState<any[]>([]);
     const [loading, setLoading] = useState(true);
     const [searchTerm, setSearchTerm] = useState('');
     const [statusFilter, setStatusFilter] = useState('ALL');
+    const [drawerTarget, setDrawerTarget] = useState<ApprovalDetailsTarget | null>(null);
 
     // Create Modal State
     const [showModal, setShowModal] = useState(false);
     const [selectedEmpId, setSelectedEmpId] = useState('');
     const [requestDate, setRequestDate] = useState(todayStr());
-    const [punchType, setPunchType] = useState('CHECK_IN');
+    const [punchType, setPunchType] = useState('check_in');
     const [requestedTime, setRequestedTime] = useState('08:00');
     const [reason, setReason] = useState('');
     const [submitting, setSubmitting] = useState(false);
@@ -3253,6 +3886,14 @@ export const MissedPunchTab: React.FC<{ employees: Employee[]; companyId: string
         try {
             const timeISO = `${requestDate}T${requestedTime}:00`;
 
+            const normalizedType = String(punchType || 'check_in').toLowerCase() === 'check_out' ? 'check_out' : 'check_in';
+            const lockState = await WorkflowEngine.checkDateLockState(companyId, requestDate);
+            if (lockState.is_locked) {
+                alert('This attendance month or payroll period is locked. Missed punch changes are blocked.');
+                setSubmitting(false);
+                return;
+            }
+
             // Insert into missed_punch_requests
             const { data: newReq, error } = await (supabase as any)
                 .from('missed_punch_requests')
@@ -3260,7 +3901,7 @@ export const MissedPunchTab: React.FC<{ employees: Employee[]; companyId: string
                     company_id: companyId,
                     employee_id: selectedEmpId,
                     request_date: requestDate,
-                    punch_type: punchType,
+                    punch_type: normalizedType,
                     requested_time: timeISO,
                     reason: reason.trim(),
                     status: 'Approved' // HR direct entry is auto-approved
@@ -3356,15 +3997,19 @@ export const MissedPunchTab: React.FC<{ employees: Employee[]; companyId: string
                     >
                         <option value="ALL">All Status</option>
                         <option value="PENDING">Pending</option>
+                        <option value="RETURNED FOR CORRECTION">Returned for Correction</option>
                         <option value="APPROVED">Approved</option>
                         <option value="REJECTED">Rejected</option>
+                        <option value="CANCELLED">Cancelled</option>
                     </select>
-                    <button
-                        onClick={() => setShowModal(true)}
-                        className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-md shadow-indigo-500/20 transition-all flex items-center gap-1.5 whitespace-nowrap"
-                    >
-                        <Plus className="w-4 h-4" /> New Application
-                    </button>
+                    {canEdit && (
+                        <button
+                            onClick={() => setShowModal(true)}
+                            className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-md shadow-indigo-500/20 transition-all flex items-center gap-1.5 whitespace-nowrap"
+                        >
+                            <Plus className="w-4 h-4" /> New Application
+                        </button>
+                    )}
                 </div>
             </div>
 
@@ -3395,8 +4040,8 @@ export const MissedPunchTab: React.FC<{ employees: Employee[]; companyId: string
                                 </td>
                                 <td className="p-4 font-semibold text-slate-700 dark:text-slate-300">{req.request_date}</td>
                                 <td className="p-4">
-                                    <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${req.punch_type === 'CHECK_IN' ? 'bg-emerald-100 text-emerald-700' : 'bg-blue-100 text-blue-700'}`}>
-                                        {req.punch_type === 'CHECK_IN' ? 'Check In' : 'Check Out'}
+                                    <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${String(req.punch_type || '').toLowerCase() === 'check_in' ? 'bg-emerald-100 text-emerald-700' : 'bg-blue-100 text-blue-700'}`}>
+                                        {String(req.punch_type || '').toLowerCase() === 'check_in' ? 'Check In' : 'Check Out'}
                                     </span>
                                 </td>
                                 <td className="p-4 font-mono font-bold text-slate-800 dark:text-slate-200">
@@ -3406,35 +4051,60 @@ export const MissedPunchTab: React.FC<{ employees: Employee[]; companyId: string
                                     {req.reason}
                                 </td>
                                 <td className="p-4">
-                                    <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold ${
-                                        req.status === 'Approved' ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400' :
-                                        req.status === 'Rejected' ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/30 dark:text-rose-400' :
-                                        'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400'
-                                    }`}>
+                                    <button
+                                        type="button"
+                                        onClick={() => setDrawerTarget({
+                                            entityType: 'MISSED_PUNCH',
+                                            entityId: req.id,
+                                            employeeId: req.employee_id,
+                                            employeeName: req.employee?.name,
+                                            employeeCode: req.employee?.employee_code,
+                                            requestDate: req.request_date,
+                                            rawEntity: req,
+                                        })}
+                                        className={`px-2.5 py-1 rounded-full text-[10px] font-bold border hover:opacity-80 cursor-pointer ${approvalBadgeClass(req.status || 'Pending')}`}
+                                        title="Click to inspect workflow timeline"
+                                    >
                                         {req.status || 'Pending'}
-                                    </span>
+                                    </button>
                                 </td>
                                 <td className="p-4 text-center">
-                                    {req.status === 'Pending' || !req.status ? (
-                                        <div className="flex justify-center gap-2">
-                                            <button
-                                                onClick={() => handleApprove(req.id)}
-                                                disabled={processingId === req.id}
-                                                className="px-2.5 py-1 bg-emerald-600 text-white rounded-lg text-[11px] font-bold hover:bg-emerald-700 transition-colors flex items-center gap-1"
-                                            >
-                                                <Check className="w-3 h-3" /> Approve
-                                            </button>
-                                            <button
-                                                onClick={() => handleReject(req.id)}
-                                                disabled={processingId === req.id}
-                                                className="px-2.5 py-1 bg-rose-600 text-white rounded-lg text-[11px] font-bold hover:bg-rose-700 transition-colors flex items-center gap-1"
-                                            >
-                                                <X className="w-3 h-3" /> Reject
-                                            </button>
-                                        </div>
-                                    ) : (
-                                        <span className="text-xs text-slate-400 font-medium">Completed</span>
-                                    )}
+                                    <div className="flex justify-center gap-2 items-center">
+                                        <button
+                                            type="button"
+                                            onClick={() => setDrawerTarget({
+                                                entityType: 'MISSED_PUNCH',
+                                                entityId: req.id,
+                                                employeeId: req.employee_id,
+                                                employeeName: req.employee?.name,
+                                                employeeCode: req.employee?.employee_code,
+                                                requestDate: req.request_date,
+                                                rawEntity: req,
+                                            })}
+                                            className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-600 hover:bg-indigo-50"
+                                            title="View Workflow Details"
+                                        >
+                                            <Eye className="w-3.5 h-3.5" />
+                                        </button>
+                                        {canEdit && (req.status === 'Pending' || !req.status) && (
+                                            <>
+                                                <button
+                                                    onClick={() => handleApprove(req.id)}
+                                                    disabled={processingId === req.id}
+                                                    className="px-2.5 py-1 bg-emerald-600 text-white rounded-lg text-[11px] font-bold hover:bg-emerald-700 transition-colors flex items-center gap-1"
+                                                >
+                                                    <Check className="w-3 h-3" /> Approve
+                                                </button>
+                                                <button
+                                                    onClick={() => handleReject(req.id)}
+                                                    disabled={processingId === req.id}
+                                                    className="px-2.5 py-1 bg-rose-600 text-white rounded-lg text-[11px] font-bold hover:bg-rose-700 transition-colors flex items-center gap-1"
+                                                >
+                                                    <X className="w-3 h-3" /> Reject
+                                                </button>
+                                            </>
+                                        )}
+                                    </div>
                                 </td>
                             </tr>
                         ))}
@@ -3487,8 +4157,8 @@ export const MissedPunchTab: React.FC<{ employees: Employee[]; companyId: string
                                         onChange={e => setPunchType(e.target.value)}
                                         className="w-full p-2.5 bg-slate-50 dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 rounded-xl text-sm"
                                     >
-                                        <option value="CHECK_IN">Check In</option>
-                                        <option value="CHECK_OUT">Check Out</option>
+                                        <option value="check_in">Check In</option>
+                                        <option value="check_out">Check Out</option>
                                     </select>
                                 </div>
                             </div>
@@ -3537,6 +4207,12 @@ export const MissedPunchTab: React.FC<{ employees: Employee[]; companyId: string
                     </div>
                 </div>
             )}
+
+            <ApprovalDetailsDrawer
+                target={drawerTarget}
+                companyId={companyId}
+                onClose={() => setDrawerTarget(null)}
+            />
         </div>
     );
 };

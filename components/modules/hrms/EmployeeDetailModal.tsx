@@ -11,6 +11,13 @@ import { JobTransitionModal } from '../../hrms/transitions/JobTransitionModal';
 import { CompensationChangeModal } from '../../hrms/transitions/CompensationChangeModal';
 import { CareerTimeline } from '../../hrms/transitions/CareerTimeline';
 import { EmployeeDocuments } from './EmployeeDocuments';
+import { ApprovalDetailsDrawer, ApprovalDetailsTarget } from '../../shared/ApprovalDetailsDrawer';
+import {
+    approvalBadgeClass,
+    mapAttendanceApplicationStatus,
+    mapOvertimeApprovalStatus,
+    resolveClientWorksite,
+} from '../../shared/attendanceApprovalUtils';
 
 interface EmployeeDetailModalProps {
     emp: Employee;
@@ -40,7 +47,114 @@ export const EmployeeDetailModal: React.FC<EmployeeDetailModalProps> = ({
     departments, locations, designations, grades, employmentTypes, payGroups, roles, employees, salaryComponents, maritalStatuses, nationalities,
     visaTypes, employeeStatuses, leavePlans
 }) => {
-    const [tab, setTab] = useState<'PROFILE' | 'JOB' | 'CONTACT' | 'FINANCIAL' | 'LEAVES' | 'DOCUMENTS' | 'TIMELINE' | 'TARGETS'>('PROFILE');
+    const [tab, setTab] = useState<'PROFILE' | 'JOB' | 'CONTACT' | 'FINANCIAL' | 'ATTENDANCE' | 'LEAVES' | 'DOCUMENTS' | 'TIMELINE' | 'TARGETS'>('PROFILE');
+
+    // Employee Attendance Tab State
+    const [attMonth, setAttMonth] = useState(() => {
+        const now = new Date();
+        return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    });
+    const [attLoading, setAttLoading] = useState(false);
+    const [attRows, setAttRows] = useState<any[]>([]);
+    const [attMpByDate, setAttMpByDate] = useState<Record<string, any>>({});
+    const [attOtByDate, setAttOtByDate] = useState<Record<string, any>>({});
+    const [attWfByEntity, setAttWfByEntity] = useState<Record<string, any>>({});
+    const [attDrawerTarget, setAttDrawerTarget] = useState<ApprovalDetailsTarget | null>(null);
+
+    useEffect(() => {
+        if (tab !== 'ATTENDANCE' || !emp.id || !emp.company_id) return;
+        let cancelled = false;
+        const loadEmpAttendance = async () => {
+            setAttLoading(true);
+            try {
+                const [y, m] = attMonth.split('-').map(Number);
+                const startDate = `${attMonth}-01`;
+                const endDate = `${attMonth}-${String(new Date(y, m, 0).getDate()).padStart(2, '0')}`;
+
+                const [aRes, mpRes, otRes, rRes] = await Promise.all([
+                    supabase
+                        .from('attendance')
+                        .select('*')
+                        .eq('company_id', emp.company_id)
+                        .eq('employee_id', emp.id)
+                        .gte('date', startDate)
+                        .lte('date', endDate)
+                        .order('date', { ascending: false }),
+                    (supabase as any)
+                        .from('missed_punch_requests')
+                        .select('*')
+                        .eq('company_id', emp.company_id)
+                        .eq('employee_id', emp.id)
+                        .gte('request_date', startDate)
+                        .lte('request_date', endDate)
+                        .order('created_at', { ascending: false }),
+                    (supabase as any)
+                        .from('overtime_requests')
+                        .select('*')
+                        .eq('company_id', emp.company_id)
+                        .eq('employee_id', emp.id)
+                        .gte('request_date', startDate)
+                        .lte('request_date', endDate)
+                        .order('created_at', { ascending: false }),
+                    supabase
+                        .from('duty_roster')
+                        .select('date, shift:org_shift_timings(name), worksite:locations!worksite_id(name)')
+                        .eq('company_id', emp.company_id)
+                        .eq('employee_id', emp.id)
+                        .gte('date', startDate)
+                        .lte('date', endDate),
+                ]);
+
+                const rosterMap: Record<string, any> = {};
+                (rRes.data || []).forEach((r: any) => { rosterMap[r.date] = r; });
+
+                const mpm: Record<string, any> = {};
+                const entityIds: string[] = [];
+                (mpRes.data || []).forEach((x: any) => {
+                    if (!mpm[x.request_date]) mpm[x.request_date] = x;
+                    if (x.id) entityIds.push(x.id);
+                });
+
+                const otm: Record<string, any> = {};
+                (otRes.data || []).forEach((x: any) => {
+                    if (!otm[x.request_date]) otm[x.request_date] = x;
+                    if (x.id) entityIds.push(x.id);
+                });
+
+                const wfm: Record<string, any> = {};
+                if (entityIds.length > 0) {
+                    const { data: wfs } = await (supabase as any)
+                        .from('workflow_instances')
+                        .select('*')
+                        .eq('company_id', emp.company_id)
+                        .in('entity_id', entityIds);
+                    (wfs || []).forEach((w: any) => { wfm[w.entity_id] = w; });
+                }
+
+                const empLoc = locations.find((l) => String(l.id) === String(emp.location_id))?.name || null;
+                const combined = (aRes.data || []).map((rec: any) => ({
+                    ...rec,
+                    roster: rosterMap[rec.date] || null,
+                    worksite: resolveClientWorksite({
+                        rosterWorksiteName: rosterMap[rec.date]?.worksite?.name,
+                        notes: rec.notes,
+                        empLocationName: empLoc,
+                    }),
+                }));
+
+                if (!cancelled) {
+                    setAttRows(combined);
+                    setAttMpByDate(mpm);
+                    setAttOtByDate(otm);
+                    setAttWfByEntity(wfm);
+                }
+            } finally {
+                if (!cancelled) setAttLoading(false);
+            }
+        };
+        loadEmpAttendance();
+        return () => { cancelled = true; };
+    }, [tab, emp.id, emp.company_id, emp.location_id, attMonth, locations]);
 
     // Leaves State
     const [employeeLeaves, setEmployeeLeaves] = useState<any[]>([]);
@@ -525,6 +639,7 @@ export const EmployeeDetailModal: React.FC<EmployeeDetailModalProps> = ({
                             { id: 'JOB', label: 'Job Info', icon: Briefcase },
                             { id: 'CONTACT', label: 'Contact', icon: Phone },
                             { id: 'FINANCIAL', label: 'Financial', icon: DollarSign },
+                            { id: 'ATTENDANCE', label: 'Attendance', icon: Clock },
                             { id: 'LEAVES', label: 'Leaves', icon: Calendar },
                             { id: 'DOCUMENTS', label: 'Documents', icon: FileText },
                             { id: 'TIMELINE', label: 'Career Timeline', icon: ArrowRightLeft },
@@ -1204,8 +1319,159 @@ export const EmployeeDetailModal: React.FC<EmployeeDetailModalProps> = ({
                             <EmployeeTargets />
                         </div>
                     )}
+
+                    {tab === 'ATTENDANCE' && (
+                        <div className="animate-fade-in-up space-y-5">
+                            <div className="flex flex-wrap items-center justify-between gap-3">
+                                <div>
+                                    <h3 className="text-xl font-bold text-slate-800 dark:text-white tracking-tight">
+                                        Employee Attendance & Approval Visibility
+                                    </h3>
+                                    <p className="text-xs text-slate-500 mt-0.5">
+                                        Daily presence, worksite, missed punch approvals, and overtime approvals
+                                    </p>
+                                </div>
+                                <input
+                                    type="month"
+                                    value={attMonth}
+                                    onChange={(e) => setAttMonth(e.target.value)}
+                                    className="px-3.5 py-2 bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 rounded-xl text-xs font-bold text-slate-700 dark:text-slate-200"
+                                />
+                            </div>
+
+                            <div className="grid grid-cols-4 gap-3">
+                                <div className="p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-900/20 border border-emerald-100 dark:border-emerald-800/40">
+                                    <div className="text-[10px] font-bold uppercase text-emerald-700 dark:text-emerald-300">Present Days</div>
+                                    <div className="text-2xl font-black text-emerald-700 dark:text-emerald-200 mt-1">
+                                        {attRows.filter((r) => r.status === 'Present').length}
+                                    </div>
+                                </div>
+                                <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-900/20 border border-rose-100 dark:border-rose-800/40">
+                                    <div className="text-[10px] font-bold uppercase text-rose-700 dark:text-rose-300">Absent / Half</div>
+                                    <div className="text-2xl font-black text-rose-700 dark:text-rose-200 mt-1">
+                                        {attRows.filter((r) => r.status === 'Absent' || r.status === 'Half Day').length}
+                                    </div>
+                                </div>
+                                <div className="p-4 rounded-2xl bg-indigo-50 dark:bg-indigo-900/20 border border-indigo-100 dark:border-indigo-800/40">
+                                    <div className="text-[10px] font-bold uppercase text-indigo-700 dark:text-indigo-300">Worked Hours</div>
+                                    <div className="text-2xl font-black text-indigo-700 dark:text-indigo-200 mt-1">
+                                        {attRows.reduce((s, r) => s + Number(r.total_hours || 0), 0).toFixed(1)}h
+                                    </div>
+                                </div>
+                                <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-900/20 border border-amber-100 dark:border-amber-800/40">
+                                    <div className="text-[10px] font-bold uppercase text-amber-700 dark:text-amber-300">Approved OT Hrs</div>
+                                    <div className="text-2xl font-black text-amber-700 dark:text-amber-200 mt-1">
+                                        {(Object.values(attOtByDate) as any[])
+                                            .filter((o) => o.status === 'Approved')
+                                            .reduce((s, o) => s + Number(o.approved_hours ?? o.ot_hours ?? 0), 0)
+                                            .toFixed(1)}h
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div className="rounded-2xl border border-slate-200 dark:border-zinc-800 overflow-x-auto bg-white dark:bg-zinc-900">
+                                <table className="w-full text-left text-xs">
+                                    <thead className="bg-slate-50 dark:bg-zinc-800 text-[10px] uppercase text-slate-400">
+                                        <tr>
+                                            <th className="px-3 py-3">Date</th>
+                                            <th className="px-3 py-3">Worksite</th>
+                                            <th className="px-3 py-3">Shift</th>
+                                            <th className="px-3 py-3">In / Out</th>
+                                            <th className="px-3 py-3">Hours</th>
+                                            <th className="px-3 py-3">Attendance Status</th>
+                                            <th className="px-3 py-3">App Approval</th>
+                                            <th className="px-3 py-3">OT Approval</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
+                                        {attLoading ? (
+                                            <tr>
+                                                <td colSpan={8} className="py-10 text-center text-slate-400">
+                                                    <Loader2 className="w-5 h-5 animate-spin mx-auto" />
+                                                </td>
+                                            </tr>
+                                        ) : attRows.length === 0 ? (
+                                            <tr>
+                                                <td colSpan={8} className="py-10 text-center text-slate-400">
+                                                    No attendance punches recorded for {attMonth}.
+                                                </td>
+                                            </tr>
+                                        ) : (
+                                            attRows.map((rec) => {
+                                                const mpReq = attMpByDate[rec.date];
+                                                const otReq = attOtByDate[rec.date];
+                                                const appSt = mapAttendanceApplicationStatus(mpReq, mpReq ? attWfByEntity[mpReq.id] : null);
+                                                const otSt = mapOvertimeApprovalStatus(otReq, Number(rec.ot_hours || otReq?.ot_hours || 0), otReq ? attWfByEntity[otReq.id] : null);
+                                                const fmtT = (iso?: string) => iso ? new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '--:--';
+                                                return (
+                                                    <tr key={rec.id} className="hover:bg-slate-50/70 dark:hover:bg-zinc-800/40">
+                                                        <td className="px-3 py-2.5 font-mono font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap">{rec.date}</td>
+                                                        <td className="px-3 py-2.5 text-slate-600 dark:text-slate-300 whitespace-nowrap">{rec.worksite}</td>
+                                                        <td className="px-3 py-2.5 text-slate-500 whitespace-nowrap">{rec.roster?.shift?.name || '—'}</td>
+                                                        <td className="px-3 py-2.5 font-mono text-slate-500 whitespace-nowrap">{fmtT(rec.check_in)} - {fmtT(rec.check_out)}</td>
+                                                        <td className="px-3 py-2.5 font-bold text-slate-800 dark:text-white">{rec.total_hours ? `${rec.total_hours}h` : '—'}</td>
+                                                        <td className="px-3 py-2.5 whitespace-nowrap">
+                                                            <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-zinc-800 text-[10px] font-bold">{rec.status}</span>
+                                                        </td>
+                                                        <td className="px-3 py-2.5 whitespace-nowrap">
+                                                            {mpReq ? (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => setAttDrawerTarget({
+                                                                        entityType: 'MISSED_PUNCH',
+                                                                        entityId: mpReq.id,
+                                                                        employeeId: emp.id,
+                                                                        employeeName: emp.name,
+                                                                        employeeCode: emp.employee_code,
+                                                                        requestDate: rec.date,
+                                                                        rawEntity: mpReq,
+                                                                    })}
+                                                                    className={`px-2 py-0.5 rounded text-[10px] font-bold border hover:opacity-80 cursor-pointer ${approvalBadgeClass(appSt)}`}
+                                                                >
+                                                                    {appSt}
+                                                                </button>
+                                                            ) : (
+                                                                <span className="text-slate-400">Not Applicable</span>
+                                                            )}
+                                                        </td>
+                                                        <td className="px-3 py-2.5 whitespace-nowrap">
+                                                            {otReq ? (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => setAttDrawerTarget({
+                                                                        entityType: 'OVERTIME_REQUEST',
+                                                                        entityId: otReq.id,
+                                                                        employeeId: emp.id,
+                                                                        employeeName: emp.name,
+                                                                        employeeCode: emp.employee_code,
+                                                                        requestDate: rec.date,
+                                                                        rawEntity: otReq,
+                                                                    })}
+                                                                    className={`px-2 py-0.5 rounded text-[10px] font-bold border hover:opacity-80 cursor-pointer ${approvalBadgeClass(otSt)}`}
+                                                                >
+                                                                    {otSt}
+                                                                </button>
+                                                            ) : (
+                                                                <span className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${approvalBadgeClass(otSt)}`}>{otSt}</span>
+                                                            )}
+                                                        </td>
+                                                    </tr>
+                                                );
+                                            })
+                                        )}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    )}
                 </div>
             </div>
+
+            <ApprovalDetailsDrawer
+                target={attDrawerTarget}
+                companyId={emp.company_id || ''}
+                onClose={() => setAttDrawerTarget(null)}
+            />
 
             {/* Modals */}
             <JobTransitionModal

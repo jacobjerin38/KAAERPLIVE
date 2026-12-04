@@ -32,7 +32,12 @@ import {
     ShieldCheck,
     Loader2,
     Mail,
-    Phone
+    Phone,
+    ClipboardList,
+    RotateCcw,
+    Lock,
+    ShieldAlert,
+    Eye
 } from 'lucide-react';
 import { Employee, AttendanceRecord, LeaveRequest } from '../hrms/types';
 import { KAA_LOGO_URL } from '../../constants';
@@ -46,6 +51,13 @@ import { TableSkeleton, DashboardSkeleton } from '../ui/LoadingSkeletons';
 import { Modal } from '../ui/Modal';
 import { WorkflowEngine } from '../../lib/WorkflowEngine'; // [NEW] Unified Engine
 import { CareerTimeline } from '../hrms/transitions/CareerTimeline'; // [NEW] Integrated real timeline
+import { ApplicationStatusCenter } from './essp/ApplicationStatusCenter';
+import { ApprovalDetailsDrawer, ApprovalDetailsTarget } from '../shared/ApprovalDetailsDrawer';
+import {
+    approvalBadgeClass,
+    mapAttendanceApplicationStatus,
+    mapOvertimeApprovalStatus,
+} from '../shared/attendanceApprovalUtils';
 // Reusing some components/styles from HRMS for consistency, but tailor for ESSP
 
 // Reusable Workflow Timeline component
@@ -73,16 +85,22 @@ const WorkflowTimeline: React.FC<{ entityId: string }> = ({ entityId }) => {
 
                 const inst = instData as any;
 
-                // Resolve assigned user if present
+                // Resolve assigned user/employee if present (FK references public.employees)
                 if (inst.assigned_to_user_id) {
-                    const { data: userProfile } = await (supabase as any)
-                        .from('profiles')
-                        .select('full_name')
-                        .eq('id', inst.assigned_to_user_id)
-                        .maybeSingle();
-                    if (userProfile) {
-                        inst.assigned_user_name = userProfile.full_name;
-                    }
+                    const [{ data: empRec }, { data: userProfile }] = await Promise.all([
+                        (supabase as any)
+                            .from('employees')
+                            .select('name')
+                            .or(`id.eq.${inst.assigned_to_user_id},profile_id.eq.${inst.assigned_to_user_id}`)
+                            .limit(1)
+                            .maybeSingle(),
+                        (supabase as any)
+                            .from('profiles')
+                            .select('full_name')
+                            .eq('id', inst.assigned_to_user_id)
+                            .maybeSingle(),
+                    ]);
+                    inst.assigned_user_name = empRec?.name || userProfile?.full_name || 'Assigned Approver';
                 }
 
                 setInstance(inst);
@@ -98,18 +116,28 @@ const WorkflowTimeline: React.FC<{ entityId: string }> = ({ entityId }) => {
 
                 const actionLogs = (actionLogsData || []) as any[];
 
-                // Resolve actor names
+                // Resolve actor names (employees primary, profiles fallback)
                 if (actionLogs && actionLogs.length > 0) {
                     const actorIds = Array.from(new Set(actionLogs.map(l => l.actor_id).filter(Boolean)));
-                    const { data: actors } = await (supabase as any)
-                        .from('profiles')
-                        .select('id, full_name')
-                        .in('id', actorIds);
+                    const [{ data: empActors }, { data: profActors }] = await Promise.all([
+                        (supabase as any)
+                            .from('employees')
+                            .select('id, name, profile_id')
+                            .in('id', actorIds),
+                        (supabase as any)
+                            .from('profiles')
+                            .select('id, full_name')
+                            .in('id', actorIds),
+                    ]);
 
-                    const actorMap = (actors || []).reduce((acc: any, curr: any) => {
-                        acc[curr.id] = curr.full_name;
-                        return acc;
-                    }, {});
+                    const actorMap: Record<string, string> = {};
+                    (profActors || []).forEach((curr: any) => {
+                        if (curr.id && curr.full_name) actorMap[curr.id] = curr.full_name;
+                    });
+                    (empActors || []).forEach((curr: any) => {
+                        if (curr.id && curr.name) actorMap[curr.id] = curr.name;
+                        if (curr.profile_id && curr.name) actorMap[curr.profile_id] = curr.name;
+                    });
 
                     actionLogs.forEach(l => {
                         l.actor_name = actorMap[l.actor_id] || 'System';
@@ -206,7 +234,7 @@ const WorkflowTimeline: React.FC<{ entityId: string }> = ({ entityId }) => {
 export const ESSP: React.FC = () => {
     const { employeeProfile, roleFlags, loading: esspLoading } = useESSP();
     const delayedLoading = useDelayLoading(esspLoading, 300);
-    const { user } = useAuth(); // Restored for backward compatibility
+    const { user, canEdit } = useAuth(); // Restored for backward compatibility
     const currentEmployee = employeeProfile;
     const isManager = roleFlags.isManager;
 
@@ -470,6 +498,14 @@ export const ESSP: React.FC = () => {
         setPunchLoading(true);
 
         try {
+            const qatarDate = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Qatar' });
+            const lockState = await WorkflowEngine.checkDateLockState(currentEmployee.company_id, qatarDate);
+            if (lockState.is_locked) {
+                alert('Attendance or payroll for the current month is locked. Punches are disabled.');
+                setPunchLoading(false);
+                return;
+            }
+
             // 1. Fetch current employee config
             const { data: empRecord } = await (supabase as any)
                 .from('employees')
@@ -1029,7 +1065,15 @@ export const ESSP: React.FC = () => {
         const [loading, setLoading] = useState(true);
         const [rejectingId, setRejectingId] = useState<string | null>(null);
         const [rejectComment, setRejectComment] = useState('');
+        const [returningId, setReturningId] = useState<string | null>(null);
+        const [returnReason, setReturnReason] = useState('');
+        const [otApprovedHoursMap, setOtApprovedHoursMap] = useState<Record<string, number>>({});
         const [actionLoading, setActionLoading] = useState<string | null>(null);
+
+        const isStrictHRAdmin =
+            roleFlags.isHR ||
+            (currentEmployee as any)?.role === 'SUPER ADMIN' ||
+            (currentEmployee as any)?.role === 'Admin';
 
         useEffect(() => {
             if (currentEmployee) fetchApprovals();
@@ -1038,20 +1082,30 @@ export const ESSP: React.FC = () => {
         const fetchApprovals = async () => {
             setLoading(true);
             try {
-                    const isHRorAdmin = roleFlags.isHR || roleFlags.isManager || roleFlags.isApprover || (currentEmployee as any)?.role === 'SUPER ADMIN' || (currentEmployee as any)?.role === 'Admin';
-                    const results = await WorkflowEngine.getMyApprovals(currentEmployee.id, currentEmployee.company_id, isHRorAdmin);
-                    setRequests(results || []);
+                const results = await WorkflowEngine.getMyApprovals(
+                    currentEmployee.id,
+                    currentEmployee.company_id,
+                    isStrictHRAdmin
+                );
+                setRequests(results || []);
             } catch (error) {
-                console.error("Error fetching approvals:", error);
+                console.error('Error fetching approvals:', error);
             }
             setLoading(false);
         };
 
-        const handleApprove = async (id: string) => {
+        const handleApprove = async (req: any) => {
             if (!confirm('Are you sure you want to approve this request?')) return;
-            setActionLoading(id);
+            setActionLoading(req.id);
             try {
-                await WorkflowEngine.approve(id, currentEmployee?.id);
+                const overrideHrs =
+                    req.trigger_type === 'OVERTIME_REQUEST' && otApprovedHoursMap[req.id] !== undefined
+                        ? Number(otApprovedHoursMap[req.id])
+                        : undefined;
+                await WorkflowEngine.approve(req.id, currentEmployee?.id, undefined, {
+                    allowAdminOverride: isStrictHRAdmin,
+                    approvedHours: overrideHrs,
+                });
                 fetchApprovals();
             } catch (err: any) {
                 alert('Approval failed: ' + err.message);
@@ -1062,12 +1116,33 @@ export const ESSP: React.FC = () => {
         const handleReject = async (id: string) => {
             setActionLoading(id);
             try {
-                await WorkflowEngine.reject(id, currentEmployee?.id, rejectComment || undefined);
+                await WorkflowEngine.reject(id, currentEmployee?.id, rejectComment || undefined, {
+                    allowAdminOverride: isStrictHRAdmin,
+                });
                 setRejectingId(null);
                 setRejectComment('');
                 fetchApprovals();
             } catch (err: any) {
                 alert('Rejection failed: ' + err.message);
+            }
+            setActionLoading(null);
+        };
+
+        const handleReturnForCorrection = async (id: string) => {
+            if (!returnReason.trim()) {
+                alert('Please enter what the employee needs to correct.');
+                return;
+            }
+            setActionLoading(id);
+            try {
+                await WorkflowEngine.returnForCorrection(id, currentEmployee?.id, returnReason.trim(), {
+                    allowAdminOverride: isStrictHRAdmin,
+                });
+                setReturningId(null);
+                setReturnReason('');
+                fetchApprovals();
+            } catch (err: any) {
+                alert('Return failed: ' + err.message);
             }
             setActionLoading(null);
         };
@@ -1206,6 +1281,31 @@ export const ESSP: React.FC = () => {
 
                                     {renderEntityDetails(req)}
 
+                                    {/* Return for Correction Dialog */}
+                                    {returningId === req.id && (
+                                        <div className="mt-4 p-4 bg-orange-50 dark:bg-orange-900/10 rounded-xl border border-orange-200 dark:border-orange-800/30">
+                                            <label className="block text-xs font-bold text-orange-700 mb-2">Reason / Correction Needed *</label>
+                                            <textarea
+                                                value={returnReason}
+                                                onChange={e => setReturnReason(e.target.value)}
+                                                placeholder="Specify what the employee must update and resubmit..."
+                                                rows={2}
+                                                className="w-full p-3 bg-white dark:bg-zinc-900 rounded-xl border border-orange-200 dark:border-orange-800 text-sm text-slate-700 dark:text-slate-200 mb-3"
+                                            />
+                                            <div className="flex gap-2 justify-end">
+                                                <button
+                                                    onClick={() => { setReturningId(null); setReturnReason(''); }}
+                                                    className="px-4 py-2 rounded-xl text-sm font-bold text-slate-500 hover:text-slate-700"
+                                                >Cancel</button>
+                                                <button
+                                                    onClick={() => handleReturnForCorrection(req.id)}
+                                                    disabled={actionLoading === req.id}
+                                                    className="px-5 py-2 rounded-xl text-sm font-bold text-white bg-orange-600 hover:bg-orange-700 transition-colors disabled:opacity-50"
+                                                >{actionLoading === req.id ? 'Returning...' : 'Confirm Return'}</button>
+                                            </div>
+                                        </div>
+                                    )}
+
                                     {/* Reject Comment Dialog */}
                                     {rejectingId === req.id && (
                                         <div className="mt-4 p-4 bg-rose-50 dark:bg-rose-900/10 rounded-xl border border-rose-100 dark:border-rose-800/30">
@@ -1231,17 +1331,43 @@ export const ESSP: React.FC = () => {
                                         </div>
                                     )}
 
-                                    {rejectingId !== req.id && (
-                                        <div className="flex gap-3 justify-end mt-4">
+                                    {rejectingId !== req.id && returningId !== req.id && (
+                                        <div className="flex flex-wrap items-center gap-3 justify-end mt-4">
+                                            {req.trigger_type === 'OVERTIME_REQUEST' && req.entity_details?.ot_hours != null && (
+                                                <div className="flex items-center gap-1.5 mr-auto bg-orange-50 dark:bg-orange-950/30 px-3 py-1.5 rounded-xl border border-orange-200 dark:border-orange-800/40">
+                                                    <span className="text-[11px] font-bold text-orange-700 dark:text-orange-300">Approved OT Hrs:</span>
+                                                    <input
+                                                        type="number"
+                                                        step="0.5"
+                                                        min="0"
+                                                        max="12"
+                                                        value={otApprovedHoursMap[req.id] ?? req.entity_details.ot_hours}
+                                                        onChange={(e) =>
+                                                            setOtApprovedHoursMap((prev) => ({
+                                                                ...prev,
+                                                                [req.id]: parseFloat(e.target.value) || 0,
+                                                            }))
+                                                        }
+                                                        className="w-16 px-2 py-0.5 text-xs font-bold rounded-lg bg-white dark:bg-zinc-900 border border-orange-200 dark:border-orange-700 text-slate-800 dark:text-white"
+                                                    />
+                                                </div>
+                                            )}
                                             <button
-                                                onClick={() => setRejectingId(req.id)}
+                                                onClick={() => { setReturningId(req.id); setRejectingId(null); }}
+                                                disabled={actionLoading === req.id}
+                                                className="px-4 py-2 rounded-xl text-sm font-bold text-orange-600 bg-orange-50 hover:bg-orange-100 border border-orange-200 transition-colors disabled:opacity-50"
+                                            >
+                                                Return for Correction
+                                            </button>
+                                            <button
+                                                onClick={() => { setRejectingId(req.id); setReturningId(null); }}
                                                 disabled={actionLoading === req.id}
                                                 className="px-5 py-2 rounded-xl text-sm font-bold text-rose-600 bg-rose-50 hover:bg-rose-100 border border-rose-100 transition-colors disabled:opacity-50"
                                             >
                                                 Reject
                                             </button>
                                             <button
-                                                onClick={() => handleApprove(req.id)}
+                                                onClick={() => handleApprove(req)}
                                                 disabled={actionLoading === req.id}
                                                 className="px-5 py-2 rounded-xl text-sm font-bold text-white bg-emerald-600 hover:bg-emerald-700 shadow-lg shadow-emerald-500/20 transition-all active:scale-95 disabled:opacity-50"
                                             >
@@ -1401,6 +1527,7 @@ export const ESSP: React.FC = () => {
         { id: 'APPROVALS', icon: CheckSquare, label: 'My Approvals' },
         { id: 'PROFILE', icon: User, label: 'My Profile' },
         { id: 'ATTENDANCE', icon: Clock, label: 'My Attendance' },
+        { id: 'APPLICATIONS', icon: ClipboardList, label: 'Application Status' },
         ...(isManager ? [{ id: 'TEAM_ATTENDANCE', icon: Users, label: 'Team Attendance' }] : []),
         { id: 'LEAVES', icon: Briefcase, label: 'My Leaves' },
         { id: 'TARGETS', icon: TrendingUp, label: 'My Targets' },
@@ -1680,13 +1807,18 @@ export const ESSP: React.FC = () => {
     const MyAttendance = () => {
         const [records, setRecords] = useState<any[]>([]);
         const [loading, setLoading] = useState(true);
-        const [filterDate, setFilterDate] = useState(new Date().toISOString().slice(0, 7)); // YYYY-MM
-        const [stats, setStats] = useState({ present: 0, absent: 0, late: 0, halfDay: 0, leaves: 0 });
+        const [filterDate, setFilterDate] = useState(() => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Qatar' }).slice(0, 7)); // YYYY-MM
+        const [stats, setStats] = useState({ present: 0, absent: 0, late: 0, halfDay: 0, leaves: 0, workedHours: 0, otHours: 0, approvedOtHours: 0 });
+        const [monthLockInfo, setMonthLockInfo] = useState<any>(null);
+        const [mpByDate, setMpByDate] = useState<Record<string, any>>({});
+        const [otByDate, setOtByDate] = useState<Record<string, any>>({});
+        const [wfByEntity, setWfByEntity] = useState<Record<string, any>>({});
+        const [drawerTarget, setDrawerTarget] = useState<ApprovalDetailsTarget | null>(null);
 
         // Missed Punch Request
         const [showMissedPunch, setShowMissedPunch] = useState(false);
         const [missedPunchForm, setMissedPunchForm] = useState({
-            request_date: new Date().toISOString().split('T')[0],
+            request_date: new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Qatar' }),
             punch_type: 'check_in' as 'check_in' | 'check_out',
             requested_time: '',
             reason: ''
@@ -1697,7 +1829,7 @@ export const ESSP: React.FC = () => {
         // OT Request
         const [showOTRequest, setShowOTRequest] = useState(false);
         const [otForm, setOTForm] = useState({
-            request_date: new Date().toISOString().split('T')[0],
+            request_date: new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Qatar' }),
             ot_hours: 1,
             reason: ''
         });
@@ -1722,41 +1854,98 @@ export const ESSP: React.FC = () => {
             const lastDay = new Date(year, month, 0).getDate();
             const startOfMonth = `${filterDate}-01`;
             const endOfMonth = `${filterDate}-${String(lastDay).padStart(2, '0')}`;
-            const todayStr = new Date().toISOString().split('T')[0];
+            const todayStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Qatar' });
 
             try {
-                // 1. Fetch existing attendance check-in records
-                const { data: attData } = await supabase.from('attendance')
-                    .select('*')
-                    .eq('employee_id', currentEmployee.id)
-                    .gte('date', startOfMonth)
-                    .lte('date', endOfMonth)
-                    .order('date', { ascending: false });
+                const [attRes, leavesRes, holidaysRes, mpRes, otRes, orgSetRes, rosterRes, lockState] = await Promise.all([
+                    supabase.from('attendance')
+                        .select('*')
+                        .eq('employee_id', currentEmployee.id)
+                        .gte('date', startOfMonth)
+                        .lte('date', endOfMonth)
+                        .order('date', { ascending: false }),
+                    (supabase as any).from('leaves')
+                        .select('*')
+                        .eq('employee_id', currentEmployee.id)
+                        .eq('status', 'Approved')
+                        .lte('start_date', endOfMonth)
+                        .gte('end_date', startOfMonth),
+                    (supabase as any).from('org_holidays')
+                        .select('date, name')
+                        .eq('company_id', currentEmployee.company_id)
+                        .gte('date', startOfMonth)
+                        .lte('date', endOfMonth),
+                    (supabase as any).from('missed_punch_requests')
+                        .select('*')
+                        .eq('company_id', currentEmployee.company_id)
+                        .eq('employee_id', currentEmployee.id)
+                        .gte('request_date', startOfMonth)
+                        .lte('request_date', endOfMonth)
+                        .order('created_at', { ascending: false }),
+                    (supabase as any).from('overtime_requests')
+                        .select('*')
+                        .eq('company_id', currentEmployee.company_id)
+                        .eq('employee_id', currentEmployee.id)
+                        .gte('request_date', startOfMonth)
+                        .lte('request_date', endOfMonth)
+                        .order('created_at', { ascending: false }),
+                    (supabase as any).from('org_attendance_settings')
+                        .select('default_weekly_off_days')
+                        .eq('company_id', currentEmployee.company_id)
+                        .maybeSingle(),
+                    supabase.from('duty_roster')
+                        .select('date, shift:org_shift_timings(name, weekly_off_days), worksite:locations!worksite_id(name)')
+                        .eq('company_id', currentEmployee.company_id)
+                        .eq('employee_id', currentEmployee.id)
+                        .gte('date', startOfMonth)
+                        .lte('date', endOfMonth),
+                    WorkflowEngine.checkDateLockState(currentEmployee.company_id, startOfMonth),
+                ]);
 
-                // 2. Fetch approved leaves for the employee
-                const { data: leavesData } = await (supabase as any).from('leaves')
-                    .select('*')
-                    .eq('employee_id', currentEmployee.id)
-                    .eq('status', 'Approved')
-                    .lte('start_date', endOfMonth)
-                    .gte('end_date', startOfMonth);
+                setMonthLockInfo(lockState);
 
-                // 3. Fetch holidays
-                const { data: holidaysData } = await (supabase as any).from('org_holidays')
-                    .select('date, name')
-                    .eq('company_id', currentEmployee.company_id)
-                    .gte('date', startOfMonth)
-                    .lte('date', endOfMonth);
+                const companyOffDays = (orgSetRes.data?.default_weekly_off_days || '5')
+                    .split(',')
+                    .map(Number)
+                    .filter((n: number) => !isNaN(n));
+
+                const rosterMap: Record<string, any> = {};
+                (rosterRes.data || []).forEach((r: any) => { rosterMap[r.date] = r; });
+
+                const mpm: Record<string, any> = {};
+                const entityIds: string[] = [];
+                (mpRes.data || []).forEach((m: any) => {
+                    if (!mpm[m.request_date]) mpm[m.request_date] = m;
+                    if (m.id) entityIds.push(m.id);
+                });
+                setMpByDate(mpm);
+
+                const otm: Record<string, any> = {};
+                (otRes.data || []).forEach((o: any) => {
+                    if (!otm[o.request_date]) otm[o.request_date] = o;
+                    if (o.id) entityIds.push(o.id);
+                });
+                setOtByDate(otm);
+
+                const wfm: Record<string, any> = {};
+                if (entityIds.length > 0) {
+                    const { data: wfs } = await (supabase as any)
+                        .from('workflow_instances')
+                        .select('*')
+                        .eq('company_id', currentEmployee.company_id)
+                        .in('entity_id', entityIds);
+                    (wfs || []).forEach((w: any) => { wfm[w.entity_id] = w; });
+                }
+                setWfByEntity(wfm);
 
                 const holidaysMap: Record<string, string> = {};
-                (holidaysData || []).forEach((h: any) => { if (h.date) holidaysMap[h.date] = h.name; });
+                (holidaysRes.data || []).forEach((h: any) => { if (h.date) holidaysMap[h.date] = h.name; });
 
                 const attMap: Record<string, any> = {};
-                (attData || []).forEach((a: any) => { if (a.date) attMap[a.date] = a; });
+                (attRes.data || []).forEach((a: any) => { if (a.date) attMap[a.date] = a; });
 
-                const leavesList = leavesData || [];
+                const leavesList = leavesRes.data || [];
 
-                // Synthesize all calendar days of the month (descending order)
                 const allDaysRecords: any[] = [];
                 for (let d = lastDay; d >= 1; d--) {
                     const dayStr = String(d).padStart(2, '0');
@@ -1764,26 +1953,35 @@ export const ESSP: React.FC = () => {
                     const dateObj = new Date(year, month - 1, d);
                     const dayOfWeek = dateObj.getDay();
 
+                    const rosterDay = rosterMap[dateKey];
+                    const shiftOffStr = rosterDay?.shift?.weekly_off_days;
+                    const effectiveOffDays = shiftOffStr
+                        ? shiftOffStr.split(',').map(Number).filter((n: number) => !isNaN(n))
+                        : companyOffDays;
+
                     const leaveMatch = leavesList.find((l: any) => dateKey >= l.start_date && dateKey <= l.end_date);
 
                     if (attMap[dateKey]) {
-                        const rec = { ...attMap[dateKey] };
+                        const rec = { ...attMap[dateKey], isLeaveDay: false, worksiteName: rosterDay?.worksite?.name || attMap[dateKey].notes || null };
                         if (leaveMatch && (rec.status === 'Absent' || !rec.check_in)) {
                             rec.status = leaveMatch.type || 'On Leave';
+                            rec.isLeaveDay = true;
                             rec.notes = rec.notes ? `${rec.notes} (Approved: ${leaveMatch.reason || leaveMatch.type})` : `Approved: ${leaveMatch.reason || leaveMatch.type}`;
                         }
                         allDaysRecords.push(rec);
                     } else {
                         const isHoliday = holidaysMap[dateKey];
-                        const isWeekend = (dayOfWeek === 5 || dayOfWeek === 6);
+                        const isWeekend = effectiveOffDays.includes(dayOfWeek);
                         const isFuture = dateKey > todayStr;
 
                         let status = 'Absent';
-                        let notes = 'No Punch Logged';
+                        let notes = rosterDay?.worksite?.name || 'No Punch Logged';
+                        let isLeaveDay = false;
 
                         if (leaveMatch) {
                             status = leaveMatch.type || 'On Leave';
                             notes = `Approved: ${leaveMatch.reason || leaveMatch.type}`;
+                            isLeaveDay = true;
                         } else if (isHoliday) {
                             status = 'Holiday';
                             notes = isHoliday;
@@ -1792,7 +1990,7 @@ export const ESSP: React.FC = () => {
                             notes = 'Weekly Off';
                         } else if (isFuture) {
                             status = 'Scheduled';
-                            notes = 'Upcoming';
+                            notes = rosterDay?.shift?.name ? `Shift: ${rosterDay.shift.name}` : 'Upcoming';
                         }
 
                         allDaysRecords.push({
@@ -1801,26 +1999,39 @@ export const ESSP: React.FC = () => {
                             check_in: null,
                             check_out: null,
                             total_hours: 0,
-                            status: status,
+                            ot_hours: 0,
+                            status,
+                            isLeaveDay,
+                            worksiteName: rosterDay?.worksite?.name || null,
                             late_minutes: 0,
-                            notes: notes
+                            notes
                         });
                     }
                 }
 
                 setRecords(allDaysRecords);
 
-                const stats = allDaysRecords.reduce((acc, curr) => {
+                const computedStats = allDaysRecords.reduce((acc, curr) => {
                     const st = (curr.status || '').toLowerCase();
                     if (st === 'present') acc.present++;
                     else if (st === 'absent') acc.absent++;
                     else if (st === 'half day') acc.halfDay++;
-                    else if (st.includes('sick') || st.includes('leave') || st.includes('annual') || st.includes('casual') || st.includes('personal')) acc.leaves++;
+                    else if (curr.isLeaveDay || st.includes('leave') || st.includes('sick') || st.includes('annual') || st.includes('casual') || st.includes('personal')) acc.leaves++;
                     if ((curr.late_minutes || 0) > 0) acc.late++;
+                    acc.workedHours += Number(curr.total_hours || 0);
                     return acc;
-                }, { present: 0, absent: 0, late: 0, halfDay: 0, leaves: 0 });
+                }, { present: 0, absent: 0, late: 0, halfDay: 0, leaves: 0, workedHours: 0, otHours: 0, approvedOtHours: 0 });
 
-                setStats(stats);
+                const otRowsMonth = otRes.data || [];
+                computedStats.otHours = Number(
+                    otRowsMonth.filter((o: any) => o.status !== 'Cancelled' && o.status !== 'Rejected').reduce((s: number, o: any) => s + Number(o.ot_hours || 0), 0).toFixed(1)
+                );
+                computedStats.approvedOtHours = Number(
+                    otRowsMonth.filter((o: any) => o.status === 'Approved').reduce((s: number, o: any) => s + Number(o.approved_hours ?? o.ot_hours ?? 0), 0).toFixed(1)
+                );
+                computedStats.workedHours = Number(computedStats.workedHours.toFixed(1));
+
+                setStats(computedStats);
             } catch (err: any) {
                 console.error('Fetch attendance error:', err);
             } finally {
@@ -1848,15 +2059,25 @@ export const ESSP: React.FC = () => {
 
 
         const handleSubmitMissedPunch = async () => {
+            if (!canEdit) {
+                alert('View-only access: You cannot submit new requests.');
+                return;
+            }
             if (!missedPunchForm.requested_time || !missedPunchForm.reason.trim()) {
                 alert('Please fill in all fields including the reason.');
                 return;
             }
             setSubmittingMissed(true);
 
-            const requestedTimestamp = new Date(`${missedPunchForm.request_date}T${missedPunchForm.requested_time}:00`).toISOString();
-
             try {
+                const lockState = await WorkflowEngine.checkDateLockState(currentEmployee.company_id, missedPunchForm.request_date);
+                if (lockState.is_locked) {
+                    alert('Attendance or payroll for the selected date is locked. Missed punch submissions are blocked for locked months.');
+                    setSubmittingMissed(false);
+                    return;
+                }
+
+                const requestedTimestamp = new Date(`${missedPunchForm.request_date}T${missedPunchForm.requested_time}:00`).toISOString();
                 const { data, error } = await (supabase as any).from('missed_punch_requests').insert([{
                     company_id: currentEmployee.company_id,
                     employee_id: currentEmployee.id,
@@ -1869,7 +2090,6 @@ export const ESSP: React.FC = () => {
 
                 if (error) throw error;
 
-                // Trigger Workflow
                 if (data && data[0] && currentEmployee) {
                     try {
                         await WorkflowEngine.startWorkflow(
@@ -1885,8 +2105,9 @@ export const ESSP: React.FC = () => {
                 }
 
                 setShowMissedPunch(false);
-                setMissedPunchForm({ request_date: new Date().toISOString().split('T')[0], punch_type: 'check_in', requested_time: '', reason: '' });
+                setMissedPunchForm({ request_date: new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Qatar' }), punch_type: 'check_in', requested_time: '', reason: '' });
                 fetchMissedRequests();
+                fetchAttendance();
             } catch (err: any) {
                 alert('Failed to submit request: ' + err.message);
             }
@@ -1894,6 +2115,10 @@ export const ESSP: React.FC = () => {
         };
 
         const handleSubmitOT = async () => {
+            if (!canEdit) {
+                alert('View-only access: You cannot submit new requests.');
+                return;
+            }
             if (currentEmployee.ot_applicable === false) {
                 alert('Overtime requests are not applicable for your role.');
                 return;
@@ -1908,6 +2133,13 @@ export const ESSP: React.FC = () => {
             }
             setSubmittingOT(true);
             try {
+                const lockState = await WorkflowEngine.checkDateLockState(currentEmployee.company_id, otForm.request_date);
+                if (lockState.is_locked) {
+                    alert('Attendance or payroll for the selected date is locked. Overtime requests are blocked for locked months.');
+                    setSubmittingOT(false);
+                    return;
+                }
+
                 const { data, error } = await (supabase as any).from('overtime_requests').insert([{
                     company_id: currentEmployee.company_id,
                     employee_id: currentEmployee.id,
@@ -1934,8 +2166,9 @@ export const ESSP: React.FC = () => {
                 }
 
                 setShowOTRequest(false);
-                setOTForm({ request_date: new Date().toISOString().split('T')[0], ot_hours: 1, reason: '' });
+                setOTForm({ request_date: new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Qatar' }), ot_hours: 1, reason: '' });
                 fetchOTRequests();
+                fetchAttendance();
             } catch (err: any) {
                 alert('Failed to submit OT request: ' + err.message);
             }
@@ -1962,32 +2195,43 @@ export const ESSP: React.FC = () => {
 
         return (
             <div className="p-8 h-full overflow-y-auto animate-page-enter">
-                <div className="flex flex-col md:flex-row justify-between items-end mb-8 gap-4">
+                <div className="flex flex-col md:flex-row justify-between items-end mb-6 gap-4">
                     <div>
                         <h1 className="text-3xl font-extrabold text-slate-900 dark:text-white tracking-tight mb-2">My Attendance</h1>
-                        <p className="text-slate-500">Track your working hours and request corrections.</p>
+                        <p className="text-slate-500">Synchronized view of daily attendance, overtime, and approval status.</p>
                     </div>
-                    <div className="flex items-center gap-3">
+                    <div className="flex flex-wrap items-center gap-3">
                         <button
-                            onClick={() => setShowMissedPunch(true)}
-                            className="px-4 py-2.5 bg-indigo-600 text-white rounded-2xl text-sm font-bold shadow-lg shadow-indigo-500/20 hover:bg-indigo-700 transition-all flex items-center gap-2"
+                            onClick={() => setActiveTab('APPLICATIONS')}
+                            className="px-4 py-2.5 bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-slate-200 rounded-2xl text-sm font-bold hover:border-indigo-300 flex items-center gap-2"
                         >
-                            <Calendar className="w-4 h-4" />
-                            Request Missed Punch
-                            {pendingCount > 0 && (
-                                <span className="ml-1 bg-white text-indigo-600 text-[10px] font-black w-5 h-5 rounded-full flex items-center justify-center">{pendingCount}</span>
-                            )}
+                            <ClipboardList className="w-4 h-4 text-indigo-600" />
+                            Application Status Center
                         </button>
-                        <button
-                            onClick={() => setShowOTRequest(true)}
-                            className="px-4 py-2.5 bg-orange-500 text-white rounded-2xl text-sm font-bold shadow-lg shadow-orange-500/20 hover:bg-orange-600 transition-all flex items-center gap-2"
-                        >
-                            <Clock className="w-4 h-4" />
-                            Request Overtime
-                            {pendingOTCount > 0 && (
-                                <span className="ml-1 bg-white text-orange-600 text-[10px] font-black w-5 h-5 rounded-full flex items-center justify-center">{pendingOTCount}</span>
-                            )}
-                        </button>
+                        {canEdit && (
+                            <>
+                                <button
+                                    onClick={() => setShowMissedPunch(true)}
+                                    className="px-4 py-2.5 bg-indigo-600 text-white rounded-2xl text-sm font-bold shadow-lg shadow-indigo-500/20 hover:bg-indigo-700 transition-all flex items-center gap-2"
+                                >
+                                    <Calendar className="w-4 h-4" />
+                                    Request Missed Punch
+                                    {pendingCount > 0 && (
+                                        <span className="ml-1 bg-white text-indigo-600 text-[10px] font-black w-5 h-5 rounded-full flex items-center justify-center">{pendingCount}</span>
+                                    )}
+                                </button>
+                                <button
+                                    onClick={() => setShowOTRequest(true)}
+                                    className="px-4 py-2.5 bg-orange-500 text-white rounded-2xl text-sm font-bold shadow-lg shadow-orange-500/20 hover:bg-orange-600 transition-all flex items-center gap-2"
+                                >
+                                    <Clock className="w-4 h-4" />
+                                    Request Overtime
+                                    {pendingOTCount > 0 && (
+                                        <span className="ml-1 bg-white text-orange-600 text-[10px] font-black w-5 h-5 rounded-full flex items-center justify-center">{pendingOTCount}</span>
+                                    )}
+                                </button>
+                            </>
+                        )}
                         <input
                             type="month"
                             value={filterDate}
@@ -1997,18 +2241,34 @@ export const ESSP: React.FC = () => {
                     </div>
                 </div>
 
-                {/* Monthly Stats */}
-                <div className="grid grid-cols-2 md:grid-cols-5 gap-4 mb-8">
+                {/* Month Lock / Payroll Finalization Guardrail Banner */}
+                {monthLockInfo?.is_locked && (
+                    <div className="mb-6 p-4 rounded-2xl bg-rose-50 dark:bg-rose-900/20 border border-rose-200 dark:border-rose-800/60 flex items-center gap-3">
+                        <Lock className="w-5 h-5 text-rose-600 shrink-0" />
+                        <div className="text-xs text-rose-800 dark:text-rose-200">
+                            <span className="font-bold">Month Locked for Payroll ({filterDate}):</span>{' '}
+                            {monthLockInfo.attendance_locked ? `Attendance period is LOCKED. ` : ''}
+                            {monthLockInfo.payroll_finalized ? `Payroll run is ${monthLockInfo.payroll_status}. ` : ''}
+                            Backdated corrections cannot modify locked snapshots automatically.
+                        </div>
+                    </div>
+                )}
+
+                {/* Monthly Stats (incl. Worked Hrs & Approved Overtime) */}
+                <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-3 mb-8">
                     {[
                         { label: 'Present', value: stats.present, color: 'text-emerald-600', bg: 'bg-emerald-50 dark:bg-emerald-900/20' },
                         { label: 'Absent', value: stats.absent, color: 'text-rose-600', bg: 'bg-rose-50 dark:bg-rose-900/20' },
                         { label: 'Half Day', value: stats.halfDay, color: 'text-amber-600', bg: 'bg-amber-50 dark:bg-amber-900/20' },
                         { label: 'Leaves', value: stats.leaves || 0, color: 'text-indigo-600', bg: 'bg-indigo-50 dark:bg-indigo-900/20' },
                         { label: 'Late', value: stats.late, color: 'text-slate-600', bg: 'bg-slate-50 dark:bg-slate-900/20' },
+                        { label: 'Worked Hrs', value: `${stats.workedHours}h`, color: 'text-cyan-600', bg: 'bg-cyan-50 dark:bg-cyan-900/20' },
+                        { label: 'Req. OT', value: `${stats.otHours}h`, color: 'text-orange-600', bg: 'bg-orange-50 dark:bg-orange-900/20' },
+                        { label: 'Appr. OT', value: `${stats.approvedOtHours}h`, color: 'text-emerald-700', bg: 'bg-emerald-50 dark:bg-emerald-900/30' },
                     ].map((stat, idx) => (
-                        <div key={idx} className={`${stat.bg} rounded-2xl p-6 flex flex-col items-center justify-center border border-transparent hover:border-current dark:border-transparent transition-all`}>
-                            <span className={`text-4xl font-black ${stat.color} mb-1`}>{stat.value}</span>
-                            <span className="text-xs font-bold uppercase tracking-wider text-slate-500">{stat.label}</span>
+                        <div key={idx} className={`${stat.bg} rounded-2xl p-4 flex flex-col items-center justify-center border border-transparent`}>
+                            <span className={`text-2xl font-black ${stat.color} mb-1`}>{stat.value}</span>
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 text-center">{stat.label}</span>
                         </div>
                     ))}
                 </div>
@@ -2076,37 +2336,46 @@ export const ESSP: React.FC = () => {
                 )}
 
                 {/* Attendance Table */}
-                <div className="bg-white dark:bg-zinc-900/50 rounded-[2rem] border border-slate-200 dark:border-zinc-800 shadow-sm overflow-hidden">
+                <div className="bg-white dark:bg-zinc-900/50 rounded-[2rem] border border-slate-200 dark:border-zinc-800 shadow-sm overflow-x-auto">
                     <table className="w-full text-left border-collapse">
                         <thead className="bg-slate-50 dark:bg-zinc-800/50">
                             <tr>
-                                <th className="p-6 text-xs font-bold text-slate-400 uppercase tracking-wider">Date</th>
-                                <th className="p-6 text-xs font-bold text-slate-400 uppercase tracking-wider">Status</th>
-                                <th className="p-6 text-xs font-bold text-slate-400 uppercase tracking-wider">Check In</th>
-                                <th className="p-6 text-xs font-bold text-slate-400 uppercase tracking-wider">Check Out</th>
-                                <th className="p-6 text-xs font-bold text-slate-400 uppercase tracking-wider">Duration</th>
-                                <th className="p-6 text-xs font-bold text-slate-400 uppercase tracking-wider">Site / Note</th>
+                                <th className="p-5 text-xs font-bold text-slate-400 uppercase tracking-wider">Date</th>
+                                <th className="p-5 text-xs font-bold text-slate-400 uppercase tracking-wider">Status</th>
+                                <th className="p-5 text-xs font-bold text-slate-400 uppercase tracking-wider">Check In</th>
+                                <th className="p-5 text-xs font-bold text-slate-400 uppercase tracking-wider">Check Out</th>
+                                <th className="p-5 text-xs font-bold text-slate-400 uppercase tracking-wider">Hours</th>
+                                <th className="p-5 text-xs font-bold text-slate-400 uppercase tracking-wider">App Approval</th>
+                                <th className="p-5 text-xs font-bold text-slate-400 uppercase tracking-wider">OT / Appr</th>
+                                <th className="p-5 text-xs font-bold text-slate-400 uppercase tracking-wider">Site / Note</th>
                             </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
                             {records.length === 0 ? (
                                 <tr>
-                                    <td colSpan={6} className="p-10 text-center text-slate-400">No records found for this month.</td>
+                                    <td colSpan={8} className="p-10 text-center text-slate-400">No records found for this month.</td>
                                 </tr>
                             ) : (
-                                records.map((record) => (
+                                records.map((record) => {
+                                    const mpReq = mpByDate[record.date];
+                                    const otReq = otByDate[record.date];
+                                    const appSt = mapAttendanceApplicationStatus(mpReq, mpReq ? wfByEntity[mpReq.id] : null);
+                                    const otSt = mapOvertimeApprovalStatus(otReq, Number(record.ot_hours || otReq?.ot_hours || 0), otReq ? wfByEntity[otReq.id] : null);
+                                    const appOt = otReq?.status === 'Approved' ? Number(otReq.approved_hours ?? otReq.ot_hours ?? 0) : 0;
+
+                                    return (
                                     <tr key={record.id} className="hover:bg-slate-50 dark:hover:bg-zinc-800/50 transition-colors">
-                                        <td className="p-6 font-bold text-slate-700 dark:text-slate-200">
+                                        <td className="p-5 font-bold text-slate-700 dark:text-slate-200 whitespace-nowrap">
                                             {new Date(record.date).toLocaleDateString('en-US', { weekday: 'short', day: 'numeric', month: 'short' })}
                                         </td>
-                                        <td className="p-6">
+                                        <td className="p-5 whitespace-nowrap">
                                             <span className={`px-3 py-1 rounded-lg text-xs font-bold uppercase tracking-wide ${
                                                 record.status === 'Present' ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400' :
                                                 record.status === 'Absent' ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/30 dark:text-rose-400' :
                                                 record.status === 'Half Day' ? 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400' :
                                                 record.status?.toLowerCase().includes('sick') ? 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400 border border-purple-200' :
                                                 record.status?.toLowerCase().includes('annual') ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400 border border-blue-200' :
-                                                record.status?.toLowerCase().includes('leave') || record.status?.toLowerCase().includes('casual') || record.status?.toLowerCase().includes('personal') ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-400 border border-indigo-200' :
+                                                record.isLeaveDay || record.status?.toLowerCase().includes('leave') || record.status?.toLowerCase().includes('casual') || record.status?.toLowerCase().includes('personal') ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-400 border border-indigo-200' :
                                                 record.status === 'Weekend' ? 'bg-slate-100 text-slate-600 dark:bg-zinc-800 dark:text-slate-400' :
                                                 record.status === 'Holiday' ? 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400' :
                                                 record.status === 'Scheduled' ? 'bg-sky-100 text-sky-700 dark:bg-sky-900/30 dark:text-sky-400' :
@@ -2115,25 +2384,68 @@ export const ESSP: React.FC = () => {
                                                 {record.status}
                                             </span>
                                         </td>
-                                        <td className="p-6 font-mono text-sm text-slate-600 dark:text-slate-400">{fmtTime(record.check_in)}</td>
-                                        <td className="p-6 font-mono text-sm text-slate-600 dark:text-slate-400">{fmtTime(record.check_out)}</td>
-                                        <td className="p-6 font-mono text-sm font-bold text-slate-700 dark:text-slate-300">{record.total_hours ? `${record.total_hours}h` : '-'}</td>
-                                        <td className="p-6 text-sm text-slate-600 dark:text-slate-300">
-                                            {record.notes ? (
-                                                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-zinc-700 max-w-[200px] truncate" title={record.notes}>
+                                        <td className="p-5 font-mono text-sm text-slate-600 dark:text-slate-400 whitespace-nowrap">{fmtTime(record.check_in)}</td>
+                                        <td className="p-5 font-mono text-sm text-slate-600 dark:text-slate-400 whitespace-nowrap">{fmtTime(record.check_out)}</td>
+                                        <td className="p-5 font-mono text-sm font-bold text-slate-700 dark:text-slate-300 whitespace-nowrap">{record.total_hours ? `${record.total_hours}h` : '-'}</td>
+                                        <td className="p-5 whitespace-nowrap">
+                                            {mpReq ? (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setDrawerTarget({
+                                                        entityType: 'MISSED_PUNCH',
+                                                        entityId: mpReq.id,
+                                                        employeeId: currentEmployee.id,
+                                                        employeeName: currentEmployee.name,
+                                                        requestDate: record.date,
+                                                        rawEntity: mpReq,
+                                                    })}
+                                                    className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border hover:opacity-80 cursor-pointer ${approvalBadgeClass(appSt)}`}
+                                                >
+                                                    {appSt}
+                                                </button>
+                                            ) : <span className="text-xs text-slate-400">—</span>}
+                                        </td>
+                                        <td className="p-5 whitespace-nowrap">
+                                            {otReq ? (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setDrawerTarget({
+                                                        entityType: 'OVERTIME_REQUEST',
+                                                        entityId: otReq.id,
+                                                        employeeId: currentEmployee.id,
+                                                        employeeName: currentEmployee.name,
+                                                        requestDate: record.date,
+                                                        rawEntity: otReq,
+                                                    })}
+                                                    className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border hover:opacity-80 cursor-pointer ${approvalBadgeClass(otSt)}`}
+                                                >
+                                                    {appOt > 0 ? `${appOt}h ` : `${otReq.ot_hours}h `}{otSt}
+                                                </button>
+                                            ) : <span className="text-xs text-slate-400">—</span>}
+                                        </td>
+                                        <td className="p-5 text-sm text-slate-600 dark:text-slate-300">
+                                            {record.notes || record.worksiteName ? (
+                                                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-zinc-700 max-w-[200px] truncate" title={record.notes || record.worksiteName}>
                                                     <MapPin className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-                                                    <span className="truncate">{record.notes}</span>
+                                                    <span className="truncate">{record.worksiteName || record.notes}</span>
                                                 </span>
                                             ) : (
                                                 <span className="text-slate-400 text-xs">—</span>
                                             )}
                                         </td>
                                     </tr>
-                                ))
+                                    );
+                                })
                             )}
                         </tbody>
                     </table>
                 </div>
+
+                <ApprovalDetailsDrawer
+                    target={drawerTarget}
+                    companyId={currentEmployee?.company_id || ''}
+                    onClose={() => setDrawerTarget(null)}
+                />
 
                 {/* Missed Punch Request Modal */}
                 {showMissedPunch && (
@@ -2528,9 +2840,16 @@ export const ESSP: React.FC = () => {
                     return;
                 }
 
-                // 2. Overlap check against existing active leaves
+                // 2. Overlap check & Month Lock check against existing active leaves
+                const lockState = await WorkflowEngine.checkDateLockState(currentEmployee.company_id, formData.from);
+                if (lockState.is_locked) {
+                    alert("Attendance or payroll for the selected leave start date is locked. Please contact HR for locked-period leave adjustments.");
+                    setSubmitting(false);
+                    return;
+                }
+
                 const hasOverlap = leaves.some((l: any) => {
-                    if (l.status === 'Rejected') return false;
+                    if (l.status === 'Rejected' || l.status === 'Cancelled') return false;
                     if (!l.start_date || !l.end_date) return false;
                     return formData.from <= l.end_date && formData.to >= l.start_date;
                 });
@@ -4275,6 +4594,7 @@ export const ESSP: React.FC = () => {
                         {activeTab === 'APPROVALS' && <MyApprovals />}
                         {activeTab === 'PROFILE' && <MyProfile />}
                         {activeTab === 'ATTENDANCE' && <MyAttendance />}
+                        {activeTab === 'APPLICATIONS' && currentEmployee && <ApplicationStatusCenter currentEmployee={currentEmployee} />}
                         {activeTab === 'TEAM_ATTENDANCE' && <TeamAttendance />}
                         {activeTab === 'LEAVES' && <MyLeaves />}
                         {activeTab === 'TARGETS' && <MyTargets />}
@@ -4301,7 +4621,7 @@ export const ESSP: React.FC = () => {
                         {activeTab === 'CHAT' && <TeamChat />}
                         {activeTab === 'REPORTS' && <ReportsListView />}
 
-                        {activeTab !== 'DASHBOARD' && activeTab !== 'APPROVALS' && activeTab !== 'PROFILE' && activeTab !== 'ATTENDANCE' && activeTab !== 'TEAM_ATTENDANCE' && activeTab !== 'LEAVES' && activeTab !== 'TARGETS' && activeTab !== 'PAYSLIPS' && activeTab !== 'ASSETS' && activeTab !== 'SUPPORT' && activeTab !== 'RESIGNATION' && activeTab !== 'BUZZ' && activeTab !== 'SURVEYS' && activeTab !== 'KUDOS' && activeTab !== 'DIRECTORY' && activeTab !== 'LEARNING' && activeTab !== 'CHAT' && activeTab !== 'REPORTS' && (
+                        {activeTab !== 'DASHBOARD' && activeTab !== 'ASSISTANT' && activeTab !== 'SKILLS' && activeTab !== 'APPROVALS' && activeTab !== 'PROFILE' && activeTab !== 'ATTENDANCE' && activeTab !== 'APPLICATIONS' && activeTab !== 'TEAM_ATTENDANCE' && activeTab !== 'LEAVES' && activeTab !== 'TARGETS' && activeTab !== 'PAYSLIPS' && activeTab !== 'ASSETS' && activeTab !== 'DOCUMENTS' && activeTab !== 'SUPPORT' && activeTab !== 'PRO_SERVICES' && activeTab !== 'RESIGNATION' && activeTab !== 'ANNOUNCEMENTS' && activeTab !== 'BUZZ' && activeTab !== 'SURVEYS' && activeTab !== 'KUDOS' && activeTab !== 'DIRECTORY' && activeTab !== 'LEARNING' && activeTab !== 'CHAT' && activeTab !== 'REPORTS' && (
                             <div className="p-10 flex flex-col items-center justify-center h-full text-slate-400 animate-page-enter">
                                 <Settings className="w-16 h-16 mb-6 opacity-20" />
                                 <h2 className="text-2xl font-black text-slate-300 dark:text-zinc-700 mb-2">Module Loading...</h2>

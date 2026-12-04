@@ -953,6 +953,172 @@ export const convertLeadToOpportunity = async (
   return newOpp;
 };
 
+// Inspect single Lead by ID
+export const getLeadById = async (leadId: string): Promise<Lead | null> => {
+  if (!leadId) return null;
+  const { data, error } = await (supabase as any)
+    .from('crm_leads')
+    .select('*')
+    .eq('id', leadId)
+    .maybeSingle();
+  if (error || !data) return null;
+  return {
+    ...data,
+    name: [data.first_name, data.last_name].filter(Boolean).join(' ') || data.organization_name || 'Lead',
+    company: data.organization_name,
+  };
+};
+
+// Duplicate detection for Opportunity -> Lead creation
+export const findPotentialDuplicateLeads = async (
+  companyId: string,
+  criteria: { organization_name?: string; email?: string; phone?: string; first_name?: string }
+): Promise<Lead[]> => {
+  if (!companyId) return [];
+  const orFilters: string[] = [];
+  if (criteria.email && criteria.email.trim()) {
+    orFilters.push(`email.ilike.${criteria.email.trim()}`);
+  }
+  if (criteria.phone && criteria.phone.trim()) {
+    orFilters.push(`phone.eq.${criteria.phone.trim()}`);
+    orFilters.push(`mobile.eq.${criteria.phone.trim()}`);
+  }
+  if (criteria.organization_name && criteria.organization_name.trim()) {
+    orFilters.push(`organization_name.ilike.%${criteria.organization_name.trim()}%`);
+  }
+  if (criteria.first_name && criteria.first_name.trim()) {
+    orFilters.push(`first_name.ilike.%${criteria.first_name.trim()}%`);
+  }
+
+  if (orFilters.length === 0) return [];
+  const { data, error } = await (supabase as any)
+    .from('crm_leads')
+    .select('*')
+    .eq('company_id', companyId)
+    .or(orFilters.join(','))
+    .order('created_at', { ascending: false })
+    .limit(10);
+
+  if (error || !data) return [];
+  return data.map((l: any) => ({
+    ...l,
+    name: [l.first_name, l.last_name].filter(Boolean).join(' ') || l.organization_name || 'Lead',
+    company: l.organization_name,
+  }));
+};
+
+// Bidirectional Link: Existing Lead <-> Opportunity
+export const linkExistingLeadToOpportunity = async (
+  oppId: string,
+  leadId: string,
+  companyId: string,
+  options?: { moveToStageId?: string }
+): Promise<boolean> => {
+  const oppPatch: any = { lead_id: leadId, updated_at: new Date().toISOString() };
+  if (options?.moveToStageId) {
+    oppPatch.stage_id = options.moveToStageId;
+  }
+
+  const { error: oppErr } = await (supabase as any)
+    .from('crm_opportunities')
+    .update(oppPatch)
+    .eq('id', oppId)
+    .eq('company_id', companyId);
+
+  if (oppErr) throw oppErr;
+
+  const { error: leadErr } = await (supabase as any)
+    .from('crm_leads')
+    .update({ converted_opportunity_id: oppId, updated_at: new Date().toISOString() })
+    .eq('id', leadId)
+    .eq('company_id', companyId);
+
+  if (leadErr) throw leadErr;
+
+  await Promise.all([
+    logActivity({
+      company_id: companyId,
+      entity_type: 'opportunity' as any,
+      entity_id: oppId,
+      action: 'linked_to_lead',
+      description: `Linked opportunity to existing lead (${leadId.slice(0, 8).toUpperCase()})`,
+    }),
+    logActivity({
+      company_id: companyId,
+      entity_type: 'lead' as any,
+      entity_id: leadId,
+      action: 'linked_to_opportunity',
+      description: `Linked lead to opportunity (${oppId.slice(0, 8).toUpperCase()})`,
+    }),
+  ]);
+
+  return true;
+};
+
+// Opportunity -> Create New Lead & Bidirectionally Link
+export const createLeadFromOpportunity = async (
+  opp: Opportunity,
+  leadInput: {
+    first_name: string;
+    last_name?: string;
+    organization_name?: string;
+    email?: string;
+    phone?: string;
+    industry?: string;
+    website?: string;
+    annual_revenue?: number;
+    qualification_notes?: string;
+    status?: string;
+    lead_owner_id?: string;
+  },
+  companyId: string,
+  options?: { moveToStageId?: string; createdByUserId?: string }
+): Promise<Lead | null> => {
+  const newLead = await createLead({
+    company_id: companyId,
+    first_name: leadInput.first_name?.trim() || opp.title || 'New Lead',
+    last_name: leadInput.last_name?.trim() || undefined,
+    organization_name: leadInput.organization_name?.trim() || opp.customer?.name || undefined,
+    email: leadInput.email?.trim() || undefined,
+    phone: leadInput.phone?.trim() || undefined,
+    industry: leadInput.industry?.trim() || undefined,
+    website: leadInput.website?.trim() || undefined,
+    annual_revenue: leadInput.annual_revenue ?? opp.amount ?? 0,
+    qualification_notes: leadInput.qualification_notes?.trim() || `Created from Opportunity: ${opp.title}`,
+    status: (leadInput.status as any) || 'New',
+    is_converted: false,
+    converted_opportunity_id: opp.id,
+    converted_customer_id: opp.customer_id || undefined,
+    lead_owner_id: leadInput.lead_owner_id || opp.owner_id || options?.createdByUserId,
+    created_by: options?.createdByUserId || opp.created_by,
+  } as any);
+
+  if (!newLead) return null;
+
+  const oppPatch: any = { lead_id: newLead.id, updated_at: new Date().toISOString() };
+  if (options?.moveToStageId) {
+    oppPatch.stage_id = options.moveToStageId;
+  }
+
+  const { error: oppUpdErr } = await (supabase as any)
+    .from('crm_opportunities')
+    .update(oppPatch)
+    .eq('id', opp.id)
+    .eq('company_id', companyId);
+
+  if (oppUpdErr) throw oppUpdErr;
+
+  await logActivity({
+    company_id: companyId,
+    entity_type: 'opportunity' as any,
+    entity_id: opp.id,
+    action: 'created_lead',
+    description: `Created & linked Lead "${[newLead.first_name, newLead.last_name].filter(Boolean).join(' ')}" from Opportunity "${opp.title}"`,
+  });
+
+  return newLead;
+};
+
 // Opportunity → Customer (Won)
 export const convertOpportunityToCustomer = async (
   opp: Opportunity,
@@ -1381,29 +1547,29 @@ export const getActivities = async (): Promise<CRMActivity[]> => {
 };
 
 export async function logActivity(activity: Partial<CRMActivity>): Promise<void> {
-  // Get current user employee ID if not provided (best effort)
+  // crm_activity_log.performed_by references public.employees(id)
   let performerId = activity.performed_by;
+  if (performerId) {
+    const mapped = await getLinkedEmployeeId(performerId);
+    if (mapped) {
+      performerId = mapped;
+    } else {
+      const { data: empDirect } = await (supabase as any)
+        .from('employees')
+        .select('id')
+        .eq('id', performerId)
+        .maybeSingle();
+      if (!empDirect) performerId = undefined;
+    }
+  }
   if (!performerId) {
     const { data: { user } } = await supabase.auth.getUser();
     if (user) {
-      // 1. Try to find employee by profile_id
-      const { data: empByProfile } = await (supabase as any).from('employees').select('id').eq('profile_id', user.id).maybeSingle();
-      if (empByProfile) {
-        performerId = empByProfile.id;
-      } else {
-        // 2. Try to find employee by email
-        const userEmail = user.email ? user.email.toLowerCase() : '';
-        const { data: empByEmail } = await (supabase as any).from('employees').select('id')
-          .or(`email.ilike.${userEmail},office_email.ilike.${userEmail},personal_email.ilike.${userEmail}`)
-          .maybeSingle();
-        if (empByEmail) {
-          performerId = empByEmail.id;
-        } else {
-          // 3. Check profile.employee_id
-          const { data: prof } = await supabase.from('profiles').select('employee_id').eq('id', user.id).maybeSingle();
-          if (prof?.employee_id) {
-            performerId = prof.employee_id;
-          }
+      performerId = await getLinkedEmployeeId(user.id);
+      if (!performerId) {
+        const { data: prof } = await supabase.from('profiles').select('employee_id').eq('id', user.id).maybeSingle();
+        if (prof?.employee_id) {
+          performerId = prof.employee_id;
         }
       }
     }
@@ -1411,7 +1577,7 @@ export async function logActivity(activity: Partial<CRMActivity>): Promise<void>
 
   const { error } = await (supabase as any).from('crm_activity_log').insert([{
     ...activity,
-    performed_by: performerId
+    performed_by: performerId || null
   }]);
 
   if (error) console.error('Error logging activity:', error);

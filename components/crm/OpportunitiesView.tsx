@@ -1,7 +1,11 @@
 import React, { useState, useEffect } from 'react';
-import { Plus, LayoutGrid, List as ListIcon, Calendar, ChevronDown, MoreHorizontal, KanbanSquare, Loader2, ArrowRight, Trophy, XCircle, Link2, Lock, Shield, Building, Mail, Phone, Globe, MapPin, X } from 'lucide-react';
-import { Opportunity, Customer, Stage, CRMViewMode } from './types';
-import { getOpportunities, createOpportunity, updateOpportunity, getStages, getCustomers, createCustomer, convertOpportunityToCustomer, checkIsAdmin, getSalesReps } from './services';
+import { Plus, LayoutGrid, List as ListIcon, Calendar, ChevronDown, MoreHorizontal, KanbanSquare, Loader2, ArrowRight, Trophy, XCircle, Link2, Lock, Shield, Building, Mail, Phone, Globe, MapPin, X, UserPlus, ExternalLink, AlertTriangle } from 'lucide-react';
+import { Opportunity, Customer, Stage, Lead, CRMViewMode } from './types';
+import {
+    getOpportunities, createOpportunity, updateOpportunity, getStages, getCustomers, createCustomer,
+    convertOpportunityToCustomer, checkIsAdmin, getSalesReps, getLeads, getLeadById,
+    findPotentialDuplicateLeads, linkExistingLeadToOpportunity, createLeadFromOpportunity
+} from './services';
 import { useAuth } from '../../contexts/AuthContext';
 
 interface OpportunitiesViewProps {
@@ -10,8 +14,9 @@ interface OpportunitiesViewProps {
 }
 
 export default function OpportunitiesView({ companyId, onConvert }: OpportunitiesViewProps) {
-    const { user, userRole, hasPermission } = useAuth();
+    const { user, userRole, hasPermission, canEdit } = useAuth();
     const isAdmin = checkIsAdmin(userRole) || hasPermission('*') || hasPermission('crm.admin') || hasPermission('crm.manage_all');
+    const canLinkLead = canEdit && (isAdmin || hasPermission('crm.leads.link') || hasPermission('crm.manage') || !hasPermission('crm.view_only'));
     const [opportunities, setOpportunities] = useState<Opportunity[]>([]);
     const [salesReps, setSalesReps] = useState<{ id: string; name: string; profileId?: string }[]>([]);
     const [selectedOwnerFilter, setSelectedOwnerFilter] = useState<string>('ALL');
@@ -26,6 +31,132 @@ export default function OpportunitiesView({ companyId, onConvert }: Opportunitie
     const [showLossModal, setShowLossModal] = useState(false);
     const [lossReason, setLossReason] = useState('');
     const [savingOpp, setSavingOpp] = useState(false);
+
+    // Opportunity <-> Lead States
+    const [linkedLeadDetails, setLinkedLeadDetails] = useState<Lead | null>(null);
+    const [showViewLeadModal, setShowViewLeadModal] = useState(false);
+    const [showLeadActionModal, setShowLeadActionModal] = useState(false);
+    const [leadActionTab, setLeadActionTab] = useState<'CREATE' | 'LINK'>('CREATE');
+    const [companyLeads, setCompanyLeads] = useState<Lead[]>([]);
+    const [selectedExistingLeadId, setSelectedExistingLeadId] = useState('');
+    const [leadSearchTerm, setLeadSearchTerm] = useState('');
+    const [duplicateLeads, setDuplicateLeads] = useState<Lead[]>([]);
+    const [savingLeadAction, setSavingLeadAction] = useState(false);
+    const [returnToQualStage, setReturnToQualStage] = useState(false);
+    const [newLeadForm, setNewLeadForm] = useState({
+        first_name: '',
+        last_name: '',
+        organization_name: '',
+        email: '',
+        phone: '',
+        industry: '',
+        website: '',
+        annual_revenue: 0,
+        qualification_notes: '',
+        status: 'New',
+    });
+
+    useEffect(() => {
+        if (showModal && activeOpp.lead_id) {
+            getLeadById(activeOpp.lead_id).then(setLinkedLeadDetails);
+        } else {
+            setLinkedLeadDetails(null);
+        }
+    }, [showModal, activeOpp.lead_id]);
+
+    const openOpportunityToLeadModal = async (mode: 'CREATE' | 'LINK') => {
+        if (!activeOpp?.id) return;
+        setLeadActionTab(mode);
+        setReturnToQualStage(false);
+        setSelectedExistingLeadId('');
+        setLeadSearchTerm('');
+
+        const cust = customers.find(c => c.id === activeOpp.customer_id);
+        const prefill = {
+            first_name: cust?.name || activeOpp.title || 'New Lead',
+            last_name: '',
+            organization_name: cust?.name || '',
+            email: cust?.primary_email || '',
+            phone: cust?.primary_phone || '',
+            industry: cust?.industry || '',
+            website: cust?.website || '',
+            annual_revenue: Number(activeOpp.amount || 0),
+            qualification_notes: `Generated from Opportunity "${activeOpp.title}" (${activeOpp.series || 'OPP'}).`,
+            status: 'New',
+        };
+        setNewLeadForm(prefill);
+        setShowLeadActionModal(true);
+
+        const [allLeads, dupes] = await Promise.all([
+            getLeads(user?.id, userRole, 'ALL', companyId),
+            findPotentialDuplicateLeads(companyId, {
+                organization_name: prefill.organization_name,
+                email: prefill.email,
+                phone: prefill.phone,
+                first_name: prefill.first_name,
+            }),
+        ]);
+        setCompanyLeads(allLeads);
+        setDuplicateLeads(dupes);
+    };
+
+    const getQualificationStageId = (): string | undefined => {
+        if (!returnToQualStage) return undefined;
+        const qualStage = stages.find(s =>
+            ['qualification', 'qualify', 'lead', 'follow-up', 'discovery', 'new'].some(k => s.name?.toLowerCase().includes(k))
+        ) || stages[0];
+        return qualStage?.id;
+    };
+
+    const handleConfirmCreateLeadFromOpp = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!activeOpp?.id) return;
+        if (returnToQualStage && !confirm('Return this Opportunity to early qualification stage in addition to creating the Lead?')) {
+            return;
+        }
+        setSavingLeadAction(true);
+        try {
+            const stageId = getQualificationStageId();
+            const created = await createLeadFromOpportunity(activeOpp as Opportunity, newLeadForm, companyId, {
+                moveToStageId: stageId,
+                createdByUserId: user?.id,
+            });
+            if (created) {
+                setActiveOpp(prev => ({ ...prev, lead_id: created.id, ...(stageId ? { stage_id: stageId } : {}) }));
+                setLinkedLeadDetails(created);
+                setShowLeadActionModal(false);
+                await loadData(true);
+                alert(`Lead "${[created.first_name, created.last_name].filter(Boolean).join(' ')}" created and linked to this Opportunity!`);
+            }
+        } catch (err: any) {
+            alert('Failed to create Lead from Opportunity: ' + (err.message || err));
+        } finally {
+            setSavingLeadAction(false);
+        }
+    };
+
+    const handleConfirmLinkExistingLead = async (leadIdOverride?: string) => {
+        const targetLeadId = leadIdOverride || selectedExistingLeadId;
+        if (!activeOpp?.id || !targetLeadId) return;
+        if (returnToQualStage && !confirm('Return this Opportunity to early qualification stage in addition to linking the Lead?')) {
+            return;
+        }
+        setSavingLeadAction(true);
+        try {
+            const stageId = getQualificationStageId();
+            await linkExistingLeadToOpportunity(activeOpp.id, targetLeadId, companyId, { moveToStageId: stageId });
+            const leadObj = await getLeadById(targetLeadId);
+            setActiveOpp(prev => ({ ...prev, lead_id: targetLeadId, ...(stageId ? { stage_id: stageId } : {}) }));
+            setLinkedLeadDetails(leadObj);
+            setShowLeadActionModal(false);
+            await loadData(true);
+            alert('Existing Lead successfully linked to this Opportunity!');
+        } catch (err: any) {
+            alert('Failed to link Lead: ' + (err.message || err));
+        } finally {
+            setSavingLeadAction(false);
+        }
+    };
 
     // Quick Add CRM Customer states
     const [showQuickCustomerModal, setShowQuickCustomerModal] = useState(false);
@@ -227,18 +358,20 @@ export default function OpportunitiesView({ companyId, onConvert }: Opportunitie
     };
 
     const onDragStart = (e: React.DragEvent, oppId: string) => {
+        if (!canEdit) return;
         setDraggedOppId(oppId);
         e.dataTransfer.effectAllowed = 'move';
     };
 
     const onDragOver = (e: React.DragEvent) => {
+        if (!canEdit) return;
         e.preventDefault();
         e.dataTransfer.dropEffect = 'move';
     };
 
     const onDrop = async (e: React.DragEvent, stageId: string) => {
         e.preventDefault();
-        if (!draggedOppId) return;
+        if (!canEdit || !draggedOppId) return;
 
         const targetStage = stages.find(s => s.id === stageId);
         const stageName = (targetStage?.name || '').toLowerCase();
@@ -334,13 +467,15 @@ export default function OpportunitiesView({ companyId, onConvert }: Opportunitie
                         <button onClick={() => setViewMode('LIST')} className={`p-2 rounded-md transition-all ${viewMode === 'LIST' ? 'bg-white dark:bg-zinc-700 shadow text-indigo-600' : 'text-slate-500 hover:text-slate-700'}`}><ListIcon size={18} /></button>
                     </div>
 
-                    <button
-                        onClick={() => { setActiveOpp({ currency: 'QAR' }); setShowModal(true); }}
-                        className="flex items-center gap-2 px-4 py-2.5 bg-indigo-600 text-white rounded-xl hover:bg-indigo-700 transition-colors shadow-md shadow-indigo-600/20 text-sm font-medium"
-                    >
-                        <Plus size={18} />
-                        <span>New Opportunity</span>
-                    </button>
+                    {canEdit && (
+                        <button
+                            onClick={() => { setActiveOpp({ currency: 'QAR' }); setShowModal(true); }}
+                            className="flex items-center gap-2 px-4 py-2.5 bg-indigo-600 text-white rounded-xl hover:bg-indigo-700 transition-colors shadow-md shadow-indigo-600/20 text-sm font-medium"
+                        >
+                            <Plus size={18} />
+                            <span>New Opportunity</span>
+                        </button>
+                    )}
                 </div>
             </div>
 
@@ -651,15 +786,68 @@ export default function OpportunitiesView({ companyId, onConvert }: Opportunitie
                                 </div>
                             </Section>
 
-                            {/* Source Lead Info */}
-                            {activeOpp.lead_id && (
-                                <Section title="Source">
-                                    <div className="p-3.5 bg-purple-50 dark:bg-purple-900/10 rounded-xl border border-purple-100 dark:border-purple-800/30 text-sm flex items-center gap-2">
-                                        <Link2 size={14} className="text-purple-600" />
-                                        <span className="font-medium text-purple-700 dark:text-purple-400">Converted from Lead</span>
+                            {/* Source / Linked Lead Info & Opportunity -> Lead Action */}
+                            <Section title="Lead Relationship">
+                                {activeOpp.lead_id ? (
+                                    <div className="p-4 bg-purple-50 dark:bg-purple-900/10 rounded-xl border border-purple-200 dark:border-purple-800/40 flex flex-wrap items-center justify-between gap-3">
+                                        <div className="flex items-center gap-2.5 text-sm">
+                                            <Link2 size={16} className="text-purple-600 shrink-0" />
+                                            <div>
+                                                <div className="font-bold text-purple-900 dark:text-purple-200">
+                                                    Linked Lead: {linkedLeadDetails ? ([linkedLeadDetails.first_name, linkedLeadDetails.last_name].filter(Boolean).join(' ') || linkedLeadDetails.organization_name) : activeOpp.lead_id.slice(0, 8)}
+                                                </div>
+                                                <div className="text-xs text-purple-600 dark:text-purple-400">
+                                                    {linkedLeadDetails?.organization_name ? `${linkedLeadDetails.organization_name} • ` : ''}
+                                                    Status: {linkedLeadDetails?.status || 'Linked'}
+                                                </div>
+                                            </div>
+                                        </div>
+                                        <div className="flex items-center gap-2">
+                                            <button
+                                                type="button"
+                                                onClick={() => setShowViewLeadModal(true)}
+                                                className="px-3 py-1.5 bg-white dark:bg-zinc-800 border border-purple-200 dark:border-purple-700 text-purple-700 dark:text-purple-300 rounded-lg text-xs font-bold hover:bg-purple-100 flex items-center gap-1"
+                                            >
+                                                <ExternalLink size={12} /> View Lead
+                                            </button>
+                                            {onConvert && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => { setShowModal(false); onConvert('LEADS'); }}
+                                                    className="px-3 py-1.5 bg-purple-600 text-white rounded-lg text-xs font-bold hover:bg-purple-700"
+                                                >
+                                                    Open Leads Module
+                                                </button>
+                                            )}
+                                        </div>
                                     </div>
-                                </Section>
-                            )}
+                                ) : (
+                                    <div className="p-4 bg-slate-50 dark:bg-zinc-800/60 rounded-xl border border-slate-200 dark:border-zinc-700 flex flex-wrap items-center justify-between gap-3">
+                                        <div className="text-xs text-slate-600 dark:text-slate-300">
+                                            <span className="font-bold text-slate-800 dark:text-white block">No Lead Linked Yet</span>
+                                            Link an existing lead or create a follow-up lead directly from this opportunity.
+                                        </div>
+                                        {activeOpp.id && canLinkLead && (
+                                            <div className="flex flex-wrap gap-2">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => openOpportunityToLeadModal('LINK')}
+                                                    className="px-3 py-1.5 bg-white dark:bg-zinc-800 border border-slate-300 dark:border-zinc-600 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-bold hover:border-indigo-400 flex items-center gap-1.5"
+                                                >
+                                                    <Link2 size={13} /> Link Existing Lead
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => openOpportunityToLeadModal('CREATE')}
+                                                    className="px-3 py-1.5 bg-indigo-600 text-white rounded-lg text-xs font-bold hover:bg-indigo-700 flex items-center gap-1.5"
+                                                >
+                                                    <UserPlus size={13} /> Create Lead from Opportunity
+                                                </button>
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
+                            </Section>
 
                             <Section title="Organization Details">
                                 <div className="p-3.5 bg-slate-50 dark:bg-zinc-800 rounded-xl border border-slate-100 dark:border-zinc-700 text-sm text-slate-500 flex items-center gap-2">
@@ -679,7 +867,7 @@ export default function OpportunitiesView({ companyId, onConvert }: Opportunitie
                         <div className="px-6 py-4 border-t border-slate-100 dark:border-zinc-800 flex justify-between items-center bg-slate-50/50 dark:bg-zinc-800/50">
                             {/* Left: Conversion Buttons */}
                             <div className="flex gap-2">
-                                {activeOpp.id && activeOpp.status === 'Open' && (
+                                {canEdit && activeOpp.id && activeOpp.status === 'Open' && (
                                     <>
                                         <button
                                             type="button"
@@ -704,10 +892,12 @@ export default function OpportunitiesView({ companyId, onConvert }: Opportunitie
                             {/* Right: Save/Cancel */}
                             <div className="flex gap-3">
                                 <button type="button" onClick={() => setShowModal(false)} disabled={savingOpp} className="px-5 py-2.5 text-slate-700 hover:bg-slate-200/50 rounded-xl transition-colors font-medium text-sm disabled:opacity-50">Cancel</button>
-                                <button type="button" onClick={handleSave} disabled={savingOpp} className="px-5 py-2.5 bg-indigo-600 text-white rounded-xl hover:bg-indigo-700 transition-colors shadow-md shadow-indigo-600/20 font-medium text-sm flex items-center gap-2 disabled:opacity-50">
-                                    {savingOpp && <Loader2 size={16} className="animate-spin" />}
-                                    <span>{savingOpp ? 'Saving...' : 'Save Opportunity'}</span>
-                                </button>
+                                {canEdit && (
+                                    <button type="button" onClick={handleSave} disabled={savingOpp} className="px-5 py-2.5 bg-indigo-600 text-white rounded-xl hover:bg-indigo-700 transition-colors shadow-md shadow-indigo-600/20 font-medium text-sm flex items-center gap-2 disabled:opacity-50">
+                                        {savingOpp && <Loader2 size={16} className="animate-spin" />}
+                                        <span>{savingOpp ? 'Saving...' : 'Save Opportunity'}</span>
+                                    </button>
+                                )}
                             </div>
                         </div>
                     </div>
@@ -894,6 +1084,218 @@ export default function OpportunitiesView({ companyId, onConvert }: Opportunitie
                                 {savingQuickCustomer ? <Loader2 size={16} className="animate-spin" /> : <Plus size={16} />}
                                 <span>Save & Select Customer</span>
                             </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* View Linked Lead Quick Modal */}
+            {showViewLeadModal && linkedLeadDetails && (
+                <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-[75] flex items-center justify-center p-4" onClick={() => setShowViewLeadModal(false)}>
+                    <div className="bg-white dark:bg-zinc-900 rounded-2xl w-full max-w-lg shadow-2xl border border-slate-200 dark:border-zinc-800 overflow-hidden" onClick={e => e.stopPropagation()}>
+                        <div className="px-6 py-4 border-b border-slate-100 dark:border-zinc-800 flex justify-between items-center bg-purple-50/70 dark:bg-purple-900/20">
+                            <div>
+                                <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                                    <Link2 size={16} className="text-purple-600" /> Linked Lead Details
+                                </h3>
+                                <p className="text-xs text-slate-500 font-mono">{linkedLeadDetails.series || linkedLeadDetails.id.slice(0, 8)}</p>
+                            </div>
+                            <button onClick={() => setShowViewLeadModal(false)} className="text-slate-400 hover:text-slate-600"><X size={18} /></button>
+                        </div>
+                        <div className="p-6 space-y-3 text-xs">
+                            <div className="grid grid-cols-2 gap-3">
+                                <div className="p-3 rounded-xl bg-slate-50 dark:bg-zinc-800">
+                                    <span className="text-slate-400 font-bold uppercase block">Lead Name</span>
+                                    <span className="font-bold text-slate-800 dark:text-white text-sm">{[linkedLeadDetails.first_name, linkedLeadDetails.last_name].filter(Boolean).join(' ') || '—'}</span>
+                                </div>
+                                <div className="p-3 rounded-xl bg-slate-50 dark:bg-zinc-800">
+                                    <span className="text-slate-400 font-bold uppercase block">Status</span>
+                                    <span className="font-bold text-purple-700 dark:text-purple-300 text-sm">{linkedLeadDetails.status || 'New'}</span>
+                                </div>
+                                <div className="p-3 rounded-xl bg-slate-50 dark:bg-zinc-800">
+                                    <span className="text-slate-400 font-bold uppercase block">Company</span>
+                                    <span className="font-semibold text-slate-700 dark:text-slate-200">{linkedLeadDetails.organization_name || '—'}</span>
+                                </div>
+                                <div className="p-3 rounded-xl bg-slate-50 dark:bg-zinc-800">
+                                    <span className="text-slate-400 font-bold uppercase block">Email / Phone</span>
+                                    <span className="font-semibold text-slate-700 dark:text-slate-200">{linkedLeadDetails.email || linkedLeadDetails.phone || '—'}</span>
+                                </div>
+                            </div>
+                            {linkedLeadDetails.qualification_notes && (
+                                <div className="p-3 rounded-xl bg-slate-50 dark:bg-zinc-800">
+                                    <span className="text-slate-400 font-bold uppercase block mb-1">Qualification Notes</span>
+                                    <p className="text-slate-600 dark:text-slate-300">{linkedLeadDetails.qualification_notes}</p>
+                                </div>
+                            )}
+                            <div className="flex justify-end gap-2 pt-2">
+                                <button onClick={() => setShowViewLeadModal(false)} className="px-4 py-2 rounded-xl bg-slate-100 text-slate-700 font-bold">Close</button>
+                                {onConvert && (
+                                    <button onClick={() => { setShowViewLeadModal(false); setShowModal(false); onConvert('LEADS'); }} className="px-4 py-2 rounded-xl bg-purple-600 text-white font-bold">Go to Leads Module</button>
+                                )}
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* Create or Link Lead from Opportunity Modal */}
+            {showLeadActionModal && activeOpp?.id && (
+                <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-[75] flex items-center justify-center p-4" onClick={() => setShowLeadActionModal(false)}>
+                    <div className="bg-white dark:bg-zinc-900 rounded-2xl w-full max-w-2xl shadow-2xl border border-slate-200 dark:border-zinc-800 overflow-hidden flex flex-col max-h-[90vh]" onClick={e => e.stopPropagation()}>
+                        <div className="px-6 py-4 border-b border-slate-100 dark:border-zinc-800 flex justify-between items-center bg-slate-50 dark:bg-zinc-800/50">
+                            <div>
+                                <h3 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                                    <UserPlus size={18} className="text-indigo-600" /> Opportunity → Lead
+                                </h3>
+                                <p className="text-xs text-slate-500 mt-0.5">Opportunity: {activeOpp.title}</p>
+                            </div>
+                            <button onClick={() => setShowLeadActionModal(false)} className="text-slate-400 hover:text-slate-600"><X size={18} /></button>
+                        </div>
+
+                        <div className="px-6 pt-4 flex gap-2 border-b border-slate-100 dark:border-zinc-800">
+                            <button
+                                type="button"
+                                onClick={() => setLeadActionTab('CREATE')}
+                                className={`px-4 py-2 text-xs font-bold border-b-2 transition-colors ${leadActionTab === 'CREATE' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-slate-500'}`}
+                            >
+                                Create New Lead
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setLeadActionTab('LINK')}
+                                className={`px-4 py-2 text-xs font-bold border-b-2 transition-colors ${leadActionTab === 'LINK' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-slate-500'}`}
+                            >
+                                Link Existing Lead ({companyLeads.length})
+                            </button>
+                        </div>
+
+                        <div className="p-6 overflow-y-auto space-y-4">
+                            {leadActionTab === 'CREATE' ? (
+                                <form onSubmit={handleConfirmCreateLeadFromOpp} className="space-y-4 text-xs">
+                                    {duplicateLeads.length > 0 && (
+                                        <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 space-y-2">
+                                            <div className="flex items-center gap-1.5 font-bold text-amber-800 dark:text-amber-300">
+                                                <AlertTriangle size={14} /> Matching Existing Lead(s) Found (Duplicate Protection)
+                                            </div>
+                                            <div className="space-y-1.5">
+                                                {duplicateLeads.slice(0, 3).map(dl => (
+                                                    <div key={dl.id} className="flex items-center justify-between bg-white dark:bg-zinc-900 px-3 py-2 rounded-lg border border-amber-100">
+                                                        <div>
+                                                            <span className="font-bold text-slate-800 dark:text-white">{[dl.first_name, dl.last_name].filter(Boolean).join(' ') || dl.organization_name || 'Lead'}</span>
+                                                            <span className="text-slate-400 ml-2">{dl.email || dl.phone || dl.organization_name}</span>
+                                                        </div>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleConfirmLinkExistingLead(dl.id)}
+                                                            className="px-2.5 py-1 bg-indigo-600 text-white rounded-md font-bold text-[11px] hover:bg-indigo-700"
+                                                        >
+                                                            Link Existing Instead
+                                                        </button>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        </div>
+                                    )}
+
+                                    <div className="grid grid-cols-2 gap-3">
+                                        <div>
+                                            <label className="block font-bold text-slate-500 uppercase mb-1">Lead / Contact First Name *</label>
+                                            <input required value={newLeadForm.first_name} onChange={e => setNewLeadForm({ ...newLeadForm, first_name: e.target.value })}
+                                                className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700" />
+                                        </div>
+                                        <div>
+                                            <label className="block font-bold text-slate-500 uppercase mb-1">Organization / Company</label>
+                                            <input value={newLeadForm.organization_name} onChange={e => setNewLeadForm({ ...newLeadForm, organization_name: e.target.value })}
+                                                className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700" />
+                                        </div>
+                                        <div>
+                                            <label className="block font-bold text-slate-500 uppercase mb-1">Email</label>
+                                            <input type="email" value={newLeadForm.email} onChange={e => setNewLeadForm({ ...newLeadForm, email: e.target.value })}
+                                                className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700" />
+                                        </div>
+                                        <div>
+                                            <label className="block font-bold text-slate-500 uppercase mb-1">Phone</label>
+                                            <input value={newLeadForm.phone} onChange={e => setNewLeadForm({ ...newLeadForm, phone: e.target.value })}
+                                                className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700" />
+                                        </div>
+                                        <div>
+                                            <label className="block font-bold text-slate-500 uppercase mb-1">Industry</label>
+                                            <input value={newLeadForm.industry} onChange={e => setNewLeadForm({ ...newLeadForm, industry: e.target.value })}
+                                                className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700" />
+                                        </div>
+                                        <div>
+                                            <label className="block font-bold text-slate-500 uppercase mb-1">Estimated Value (QAR)</label>
+                                            <input type="number" value={newLeadForm.annual_revenue} onChange={e => setNewLeadForm({ ...newLeadForm, annual_revenue: Number(e.target.value) })}
+                                                className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700" />
+                                        </div>
+                                    </div>
+
+                                    <div>
+                                        <label className="block font-bold text-slate-500 uppercase mb-1">Notes / Follow-up Reason</label>
+                                        <textarea rows={2} value={newLeadForm.qualification_notes} onChange={e => setNewLeadForm({ ...newLeadForm, qualification_notes: e.target.value })}
+                                            className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700" />
+                                    </div>
+
+                                    <label className="flex items-center gap-2 p-3 rounded-xl bg-slate-50 dark:bg-zinc-800/60 cursor-pointer">
+                                        <input type="checkbox" checked={returnToQualStage} onChange={e => setReturnToQualStage(e.target.checked)} className="rounded text-indigo-600" />
+                                        <span className="font-semibold text-slate-700 dark:text-slate-200">Also return this Opportunity stage to early Qualification</span>
+                                    </label>
+
+                                    <div className="flex justify-end gap-2 pt-2">
+                                        <button type="button" onClick={() => setShowLeadActionModal(false)} className="px-4 py-2 rounded-xl bg-slate-100 text-slate-600 font-bold">Cancel</button>
+                                        <button type="submit" disabled={savingLeadAction} className="px-5 py-2 rounded-xl bg-indigo-600 text-white font-bold hover:bg-indigo-700 flex items-center gap-1.5">
+                                            {savingLeadAction ? <Loader2 size={14} className="animate-spin" /> : <UserPlus size={14} />}
+                                            Create & Link Lead
+                                        </button>
+                                    </div>
+                                </form>
+                            ) : (
+                                <div className="space-y-4 text-xs">
+                                    <input
+                                        type="text"
+                                        placeholder="Search existing leads by name, company, email..."
+                                        value={leadSearchTerm}
+                                        onChange={e => setLeadSearchTerm(e.target.value)}
+                                        className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700"
+                                    />
+                                    <div className="max-h-60 overflow-y-auto divide-y divide-slate-100 dark:divide-zinc-800 border border-slate-200 dark:border-zinc-700 rounded-xl">
+                                        {companyLeads
+                                            .filter(l => {
+                                                if (!leadSearchTerm.trim()) return true;
+                                                const q = leadSearchTerm.toLowerCase();
+                                                const fullName = [l.first_name, l.last_name].filter(Boolean).join(' ').toLowerCase();
+                                                return fullName.includes(q) || (l.organization_name || '').toLowerCase().includes(q) || (l.email || '').toLowerCase().includes(q);
+                                            })
+                                            .map(l => (
+                                                <label key={l.id} className="flex items-center justify-between p-3 hover:bg-slate-50 dark:hover:bg-zinc-800 cursor-pointer">
+                                                    <div className="flex items-center gap-2.5">
+                                                        <input type="radio" name="existingLeadPick" checked={selectedExistingLeadId === l.id} onChange={() => setSelectedExistingLeadId(l.id)} />
+                                                        <div>
+                                                            <div className="font-bold text-slate-800 dark:text-white">{[l.first_name, l.last_name].filter(Boolean).join(' ') || l.organization_name || 'Lead'}</div>
+                                                            <div className="text-[11px] text-slate-400">{l.organization_name || '—'} • {l.email || l.phone || 'No contact'}</div>
+                                                        </div>
+                                                    </div>
+                                                    <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-zinc-700 text-[10px] font-bold">{l.status || 'New'}</span>
+                                                </label>
+                                            ))}
+                                    </div>
+                                    <label className="flex items-center gap-2 p-3 rounded-xl bg-slate-50 dark:bg-zinc-800/60 cursor-pointer">
+                                        <input type="checkbox" checked={returnToQualStage} onChange={e => setReturnToQualStage(e.target.checked)} className="rounded text-indigo-600" />
+                                        <span className="font-semibold text-slate-700 dark:text-slate-200">Also return this Opportunity stage to early Qualification</span>
+                                    </label>
+                                    <div className="flex justify-end gap-2">
+                                        <button type="button" onClick={() => setShowLeadActionModal(false)} className="px-4 py-2 rounded-xl bg-slate-100 text-slate-600 font-bold">Cancel</button>
+                                        <button
+                                            type="button"
+                                            disabled={!selectedExistingLeadId || savingLeadAction}
+                                            onClick={() => handleConfirmLinkExistingLead()}
+                                            className="px-5 py-2 rounded-xl bg-indigo-600 text-white font-bold hover:bg-indigo-700 disabled:opacity-50"
+                                        >
+                                            {savingLeadAction ? 'Linking...' : 'Link Selected Lead'}
+                                        </button>
+                                    </div>
+                                </div>
+                            )}
                         </div>
                     </div>
                 </div>

@@ -159,7 +159,20 @@ const AppContent: React.FC = () => {
       case '/performance': return 'performance.view';
       case '/travel': return 'travel.view';
       case '/pro': return 'pro.view';
-      case '/organisation': return 'org.structure.view';
+      case '/organisation': {
+        if (
+          hasPermission('org.structure.view') ||
+          hasPermission('org.settings.manage') ||
+          hasPermission('org.email.manage') ||
+          hasPermission('org.email.logs.view') ||
+          hasPermission('org.users.manage') ||
+          hasPermission('org.roles.manage') ||
+          hasPermission('*')
+        ) {
+          return null;
+        }
+        return 'org.structure.view';
+      }
       case '/essp': return 'essp.view';
       default: return null;
     }

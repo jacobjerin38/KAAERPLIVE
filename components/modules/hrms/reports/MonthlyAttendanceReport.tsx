@@ -368,7 +368,8 @@ export const MonthlyAttendanceReport: React.FC = () => {
                 'Employee Name': s.employee_name || '—',
                 'Department': s.department_name || '—',
                 'Designation': s.designation || '—',
-                'Location': s.location_name || '—',
+                'Worksite': s.worksite_name || s.location_name || 'Not Recorded',
+                'Client': s.client_name || '—',
                 'Manager': s.manager_name || '—',
                 'Calendar Days': s.calendar_days || kpiSummary.daysInMonth,
                 'Present Days': s.present_days || 0,
@@ -380,6 +381,7 @@ export const MonthlyAttendanceReport: React.FC = () => {
                 'Early Days': s.early_days || 0,
                 'OT Days': s.ot_days || 0,
                 'Total OT Hours': s.total_ot_hours || 0,
+                'Approved OT Hours': s.total_approved_ot_hours || 0,
                 'Total Worked Hours': Number(s.total_worked_hours || 0).toFixed(1),
                 'Avg Hours/Day': Number(s.avg_worked_hours || 0).toFixed(1),
                 'Paid Days': paidDays,
@@ -398,16 +400,20 @@ export const MonthlyAttendanceReport: React.FC = () => {
                     'Employee Name': s.employee_name,
                     'Department': s.department_name,
                     'Date': r.date,
+                    'Worksite': r.worksite_name || s.worksite_name || s.location_name || 'Not Recorded',
                     'Shift': r.shift_name || 'Standard',
                     'Scheduled Start': r.shift_start || '08:00',
                     'Scheduled End': r.shift_end || '16:00',
                     'Check In': r.check_in ? new Date(r.check_in).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—',
                     'Check Out': r.check_out ? new Date(r.check_out).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—',
                     'Total Hours': r.total_hours || 0,
-                    'Status': r.status || '—',
+                    'Attendance Status': r.status || '—',
+                    'Attendance App Approval': r.attendance_application_status || 'Not Applicable',
                     'Late Minutes': r.late_minutes || 0,
                     'Early Minutes': r.early_minutes || 0,
                     'OT Hours': r.ot_hours || 0,
+                    'Approved OT Hours': r.approved_ot_hours || 0,
+                    'OT Approval Status': r.overtime_approval_status || ((r.ot_hours || 0) > 0 ? 'Not Applied' : 'No Overtime'),
                     'Source': r.source || 'MANUAL'
                 });
             });
@@ -428,6 +434,46 @@ export const MonthlyAttendanceReport: React.FC = () => {
         a.download = `Monthly_Attendance_Report_${selectedMonth}.xlsx`;
         a.click();
         URL.revokeObjectURL(url);
+    };
+
+    // Export Summary to CSV
+    const handleExportCSV = () => {
+        if (!filteredEmployees.length) return alert('No data to export.');
+        const headers = [
+            'Employee Code', 'Employee Name', 'Department', 'Worksite', 'Calendar Days',
+            'Present Days', 'Absent Days', 'Half Days', 'Leave Days', 'Missing Punch',
+            'Late Days', 'OT Hours', 'Approved OT Hours', 'Worked Hours', 'Paid Days', 'LOP Days'
+        ];
+        const rows = filteredEmployees.map(item => {
+            const s = item.summary;
+            const lopDays = (s.absent_days || 0) + ((s.half_days || 0) * 0.5);
+            const paidDays = Math.max(0, Number(s.calendar_days || kpiSummary.daysInMonth) - lopDays);
+            return [
+                `"${s.employee_code || ''}"`,
+                `"${s.employee_name || ''}"`,
+                `"${s.department_name || ''}"`,
+                `"${s.worksite_name || s.location_name || 'Not Recorded'}"`,
+                s.calendar_days || kpiSummary.daysInMonth,
+                s.present_days || 0,
+                s.absent_days || 0,
+                s.half_days || 0,
+                s.leave_days || 0,
+                s.missing_punch_days || 0,
+                s.late_days || 0,
+                Number(s.total_ot_hours || 0).toFixed(1),
+                Number(s.total_approved_ot_hours || 0).toFixed(1),
+                Number(s.total_worked_hours || 0).toFixed(1),
+                paidDays,
+                lopDays
+            ].join(',');
+        });
+        const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows].join('\n');
+        const link = document.createElement('a');
+        link.setAttribute('href', encodeURI(csvContent));
+        link.setAttribute('download', `Monthly_Attendance_Report_${selectedMonth}.csv`);
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
     };
 
     // Print Menu State
@@ -454,7 +500,7 @@ export const MonthlyAttendanceReport: React.FC = () => {
                         <td style="font-family: monospace; font-weight: bold;">${s.employee_code || '—'}</td>
                         <td style="font-weight: bold; color: #0f172a;">${s.employee_name || '—'}</td>
                         <td>${s.department_name || '—'}</td>
-                        <td style="color: #475569;">${s.designation || '—'}</td>
+                        <td style="color: #334155; font-weight: 600;">${s.worksite_name || s.location_name || 'Not Recorded'}</td>
                         <td style="text-align: center;">${s.calendar_days || kpiSummary.daysInMonth}</td>
                         <td style="text-align: center; font-weight: bold; color: #059669;">${s.present_days || 0}</td>
                         <td style="text-align: center; font-weight: bold; color: #dc2626;">${s.absent_days || 0}</td>
@@ -463,6 +509,7 @@ export const MonthlyAttendanceReport: React.FC = () => {
                         <td style="text-align: center; color: #94a3b8;">${s.missing_punch_days || 0}</td>
                         <td style="text-align: center; color: #ea580c; font-weight: bold;">${s.late_days || 0}</td>
                         <td style="text-align: center; color: #b45309; font-weight: bold;">${Number(s.total_ot_hours || 0).toFixed(1)}</td>
+                        <td style="text-align: center; color: #047857; font-weight: bold;">${Number(s.total_approved_ot_hours || 0).toFixed(1)}</td>
                         <td style="text-align: center; font-weight: bold;">${Number(s.total_worked_hours || 0).toFixed(1)}</td>
                         <td style="text-align: center; font-weight: 900; background: #ecfdf5; color: #065f46;">${paidDays}</td>
                         <td style="text-align: center; font-weight: 900; background: #fff1f2; color: #9f1239;">${lopDays}</td>
@@ -478,18 +525,19 @@ export const MonthlyAttendanceReport: React.FC = () => {
                             <th style="width: 70px;">Emp Code</th>
                             <th>Employee Name</th>
                             <th>Department</th>
-                            <th>Designation</th>
-                            <th style="text-align: center; width: 45px;">Cal</th>
-                            <th style="text-align: center; width: 45px; color: #059669;">Pres</th>
-                            <th style="text-align: center; width: 45px; color: #dc2626;">Abs</th>
-                            <th style="text-align: center; width: 45px; color: #4f46e5;">Leave</th>
-                            <th style="text-align: center; width: 45px; color: #d97706;">Half</th>
-                            <th style="text-align: center; width: 45px;">Miss</th>
-                            <th style="text-align: center; width: 45px; color: #ea580c;">Late</th>
-                            <th style="text-align: center; width: 50px; color: #b45309;">OT Hrs</th>
-                            <th style="text-align: center; width: 60px;">Worked</th>
-                            <th style="text-align: center; width: 55px; background: #d1fae5; color: #065f46;">Paid Days</th>
-                            <th style="text-align: center; width: 45px; background: #ffe4e6; color: #9f1239;">LOP</th>
+                            <th>Worksite</th>
+                            <th style="text-align: center; width: 42px;">Cal</th>
+                            <th style="text-align: center; width: 42px; color: #059669;">Pres</th>
+                            <th style="text-align: center; width: 42px; color: #dc2626;">Abs</th>
+                            <th style="text-align: center; width: 42px; color: #4f46e5;">Leave</th>
+                            <th style="text-align: center; width: 42px; color: #d97706;">Half</th>
+                            <th style="text-align: center; width: 42px;">Miss</th>
+                            <th style="text-align: center; width: 42px; color: #ea580c;">Late</th>
+                            <th style="text-align: center; width: 48px; color: #b45309;">OT Hrs</th>
+                            <th style="text-align: center; width: 52px; color: #047857;">App OT</th>
+                            <th style="text-align: center; width: 55px;">Worked</th>
+                            <th style="text-align: center; width: 52px; background: #d1fae5; color: #065f46;">Paid</th>
+                            <th style="text-align: center; width: 42px; background: #ffe4e6; color: #9f1239;">LOP</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -532,7 +580,7 @@ export const MonthlyAttendanceReport: React.FC = () => {
                         <tr>
                             <td style="text-align: center; font-weight: bold; width: 35px; border: 1px solid #000; padding: 3px;">${idx + 1}</td>
                             <td style="text-align: center; width: 85px; border: 1px solid #000; padding: 3px;">${formattedDate}</td>
-                            <td style="text-align: center; width: 50px; border: 1px solid #000; padding: 3px;">${s.location_name || '17'}</td>
+                            <td style="text-align: center; width: 75px; border: 1px solid #000; padding: 3px;">${r.worksite_name || s.worksite_name || s.location_name || 'Not Recorded'}</td>
                             <td style="text-align: center; width: 65px; font-family: monospace; border: 1px solid #000; padding: 3px;">${cin}</td>
                             <td style="text-align: center; width: 85px; border: 1px solid #000; padding: 3px;">${formattedDate}</td>
                             <td style="text-align: center; width: 65px; font-family: monospace; border: 1px solid #000; padding: 3px;">${cout}</td>
@@ -578,10 +626,10 @@ export const MonthlyAttendanceReport: React.FC = () => {
                                     <td style="padding: 2px 0; font-weight: bold;">${s.department_name || 'IT Infrastructure Operations / Information Technology Departmen'}</td>
                                 </tr>
                                 <tr>
-                                    <td style="padding: 2px 0; color: #334155;"><strong>PO Number</strong></td>
-                                    <td style="padding: 2px 0; font-weight: bold;">—</td>
+                                    <td style="padding: 2px 0; color: #334155;"><strong>Worksite / Client</strong></td>
+                                    <td style="padding: 2px 0; font-weight: bold;">${s.worksite_name || s.location_name || 'Not Recorded'}${s.client_name ? ` (${s.client_name})` : ''}</td>
                                     <td style="padding: 2px 0; color: #334155;"><strong>Sponsor</strong></td>
-                                    <td style="padding: 2px 0; font-weight: bold;">POWER ENGINEERING CORPORATION W.L.L.</td>
+                                    <td style="padding: 2px 0; font-weight: bold;">${companyInfo?.display_name || companyInfo?.name || 'POWER ENGINEERING CORPORATION W.L.L.'}</td>
                                 </tr>
                             </table>
                         </div>
@@ -673,14 +721,18 @@ export const MonthlyAttendanceReport: React.FC = () => {
                     return `
                         <tr>
                             <td style="font-weight: bold; white-space: nowrap;">${r.date} <span style="font-weight: normal; color: #64748b;">(${dayName})</span></td>
+                            <td>${r.worksite_name || s.worksite_name || s.location_name || 'Not Recorded'}</td>
                             <td>${r.shift_name || 'Standard'}</td>
                             <td style="font-family: monospace; color: #64748b;">${sched}</td>
                             <td style="font-family: monospace; font-weight: bold;">${cin}</td>
                             <td style="font-family: monospace; font-weight: bold;">${cout}</td>
                             <td style="text-align: center; font-weight: bold;">${Number(r.total_hours || 0).toFixed(1)}</td>
                             <td><span class="badge ${statusClass}">${r.status || 'Present'}</span></td>
+                            <td style="font-size: 7.5pt; font-weight: 600;">${r.attendance_application_status || 'Not Applicable'}</td>
                             <td style="text-align: center; font-size: 8pt; color: ${isLate ? '#dc2626' : isEarly ? '#d97706' : '#64748b'};">${lateEarlyText}</td>
                             <td style="text-align: center; font-weight: bold; color: #b45309;">${(r.ot_hours || 0) > 0 ? Number(r.ot_hours).toFixed(1) + 'h' : '—'}</td>
+                            <td style="text-align: center; font-weight: bold; color: #047857;">${(r.approved_ot_hours || 0) > 0 ? Number(r.approved_ot_hours).toFixed(1) + 'h' : '—'}</td>
+                            <td style="font-size: 7.5pt; font-weight: 600;">${r.overtime_approval_status || ((r.ot_hours || 0) > 0 ? 'Not Applied' : 'No Overtime')}</td>
                             <td style="font-size: 7.5pt; color: #64748b; text-transform: uppercase;">${r.source || 'MANUAL'}</td>
                         </tr>
                     `;
@@ -709,20 +761,24 @@ export const MonthlyAttendanceReport: React.FC = () => {
                         <table class="data-table">
                             <thead>
                                 <tr>
-                                    <th style="width: 85px;">Date</th>
-                                    <th style="width: 75px;">Shift</th>
-                                    <th style="width: 85px;">Scheduled</th>
-                                    <th style="width: 65px;">Check In</th>
-                                    <th style="width: 65px;">Check Out</th>
-                                    <th style="width: 45px; text-align: center;">Hours</th>
-                                    <th style="width: 65px;">Status</th>
-                                    <th style="width: 80px; text-align: center;">Late / Early</th>
-                                    <th style="width: 50px; text-align: center;">OT Hrs</th>
-                                    <th style="width: 65px;">Source</th>
+                                    <th style="width: 78px;">Date</th>
+                                    <th style="width: 85px;">Worksite</th>
+                                    <th style="width: 65px;">Shift</th>
+                                    <th style="width: 75px;">Scheduled</th>
+                                    <th style="width: 58px;">Check In</th>
+                                    <th style="width: 58px;">Check Out</th>
+                                    <th style="width: 40px; text-align: center;">Hours</th>
+                                    <th style="width: 60px;">Status</th>
+                                    <th style="width: 72px;">App Approval</th>
+                                    <th style="width: 72px; text-align: center;">Late / Early</th>
+                                    <th style="width: 45px; text-align: center;">OT Hrs</th>
+                                    <th style="width: 48px; text-align: center;">App OT</th>
+                                    <th style="width: 70px;">OT Approval</th>
+                                    <th style="width: 55px;">Source</th>
                                 </tr>
                             </thead>
                             <tbody>
-                                ${dailyRows || '<tr><td colspan="10" style="text-align: center; padding: 12px; color: #94a3b8;">No records logged</td></tr>'}
+                                ${dailyRows || '<tr><td colspan="14" style="text-align: center; padding: 12px; color: #94a3b8;">No records logged</td></tr>'}
                             </tbody>
                         </table>
                     </div>
@@ -1173,6 +1229,13 @@ export const MonthlyAttendanceReport: React.FC = () => {
                     </button>
 
                     <button
+                        onClick={handleExportCSV}
+                        className="px-3.5 py-2.5 bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 hover:border-emerald-400 text-slate-700 dark:text-slate-200 rounded-xl text-sm font-bold shadow-sm transition-all flex items-center gap-2"
+                    >
+                        <Download className="w-4 h-4 text-emerald-600" /> CSV
+                    </button>
+
+                    <button
                         onClick={handleExportExcel}
                         className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-sm font-bold shadow-lg shadow-emerald-500/20 transition-all flex items-center gap-2"
                     >
@@ -1394,6 +1457,7 @@ export const MonthlyAttendanceReport: React.FC = () => {
                                     <th className="p-3 w-10 no-print"></th>
                                     <th className="p-3">Employee</th>
                                     <th className="p-3">Department / Role</th>
+                                    <th className="p-3">Worksite</th>
                                     <th className="p-3 text-center">Calendar</th>
                                     <th className="p-3 text-center text-emerald-600">Present</th>
                                     <th className="p-3 text-center text-rose-600">Absent</th>
@@ -1402,6 +1466,7 @@ export const MonthlyAttendanceReport: React.FC = () => {
                                     <th className="p-3 text-center text-slate-500">Missing</th>
                                     <th className="p-3 text-center text-orange-600">Late</th>
                                     <th className="p-3 text-center text-amber-500">OT Hrs</th>
+                                    <th className="p-3 text-center text-emerald-600">Appr OT</th>
                                     <th className="p-3 text-center">Worked Hrs</th>
                                     <th className="p-3 text-center font-black text-emerald-700 dark:text-emerald-400">Paid Days</th>
                                     <th className="p-3 text-center font-black text-rose-700 dark:text-rose-400">LOP</th>
@@ -1433,6 +1498,15 @@ export const MonthlyAttendanceReport: React.FC = () => {
                                                     <div className="text-slate-700 dark:text-slate-300 font-medium">{s.department_name}</div>
                                                     <div className="text-[11px] text-slate-400">{s.designation || '—'}</div>
                                                 </td>
+                                                <td className="p-3">
+                                                    <span className={`px-2 py-0.5 rounded-lg text-[11px] font-semibold ${
+                                                        !s.worksite_name || s.worksite_name === 'Not Recorded'
+                                                            ? 'bg-slate-100 text-slate-400 dark:bg-zinc-800'
+                                                            : 'bg-amber-50 text-amber-700 dark:bg-amber-900/20 dark:text-amber-300'
+                                                    }`}>
+                                                        {s.worksite_name || s.location_name || 'Not Recorded'}
+                                                    </span>
+                                                </td>
                                                 <td className="p-3 text-center font-semibold text-slate-600 dark:text-slate-400">{s.calendar_days || kpiSummary.daysInMonth}</td>
                                                 <td className="p-3 text-center font-bold text-emerald-600">{s.present_days || 0}</td>
                                                 <td className="p-3 text-center font-bold text-rose-600">{s.absent_days || 0}</td>
@@ -1441,6 +1515,7 @@ export const MonthlyAttendanceReport: React.FC = () => {
                                                 <td className="p-3 text-center font-bold text-slate-400">{s.missing_punch_days || 0}</td>
                                                 <td className="p-3 text-center font-bold text-orange-600">{s.late_days || 0}</td>
                                                 <td className="p-3 text-center font-bold text-amber-600">{Number(s.total_ot_hours || 0).toFixed(1)}</td>
+                                                <td className="p-3 text-center font-bold text-emerald-600">{Number(s.total_approved_ot_hours || 0).toFixed(1)}</td>
                                                 <td className="p-3 text-center font-bold text-slate-700 dark:text-slate-300">{Number(s.total_worked_hours || 0).toFixed(1)}</td>
                                                 <td className="p-3 text-center font-black bg-emerald-50/50 dark:bg-emerald-950/20 text-emerald-700 dark:text-emerald-400 rounded-lg">{paidDays}</td>
                                                 <td className="p-3 text-center font-black bg-rose-50/50 dark:bg-rose-950/20 text-rose-700 dark:text-rose-400 rounded-lg">{lopDays}</td>
@@ -1449,7 +1524,7 @@ export const MonthlyAttendanceReport: React.FC = () => {
                                             {/* Expandable Daily Drill-Down */}
                                             {isExpanded && (
                                                 <tr>
-                                                    <td colSpan={14} className="p-0 bg-slate-50/80 dark:bg-zinc-950/40">
+                                                    <td colSpan={16} className="p-0 bg-slate-50/80 dark:bg-zinc-950/40">
                                                         <div className="p-4 pl-12 border-y border-slate-200 dark:border-zinc-800 space-y-3">
                                                             <div className="flex justify-between items-center">
                                                                 <h4 className="font-bold text-slate-800 dark:text-white text-xs flex items-center gap-2">
@@ -1465,15 +1540,19 @@ export const MonthlyAttendanceReport: React.FC = () => {
                                                                     <thead>
                                                                         <tr className="bg-slate-100 dark:bg-zinc-800 text-slate-500 font-bold uppercase border-b border-slate-200 dark:border-zinc-700">
                                                                             <th className="p-2.5">Date</th>
+                                                                            <th className="p-2.5">Worksite</th>
                                                                             <th className="p-2.5">Shift</th>
                                                                             <th className="p-2.5">Scheduled</th>
                                                                             <th className="p-2.5">Check In</th>
                                                                             <th className="p-2.5">Check Out</th>
                                                                             <th className="p-2.5 text-center">Hours</th>
                                                                             <th className="p-2.5">Status</th>
+                                                                            <th className="p-2.5">App Approval</th>
                                                                             <th className="p-2.5 text-center">Late / Early</th>
                                                                             <th className="p-2.5 text-center">OT Hrs</th>
-                                                                            <th className="p-2.5">Punch Source</th>
+                                                                            <th className="p-2.5 text-center">Appr OT</th>
+                                                                            <th className="p-2.5">OT Approval</th>
+                                                                            <th className="p-2.5">Source</th>
                                                                         </tr>
                                                                     </thead>
                                                                     <tbody className="divide-y divide-slate-100 dark:divide-zinc-800">
@@ -1482,7 +1561,7 @@ export const MonthlyAttendanceReport: React.FC = () => {
                                                                             if (!fullRecords || fullRecords.length === 0) {
                                                                                 return (
                                                                                     <tr>
-                                                                                        <td colSpan={10} className="p-4 text-center text-slate-400">
+                                                                                        <td colSpan={14} className="p-4 text-center text-slate-400">
                                                                                             No punch transactions logged for this employee this month.
                                                                                         </td>
                                                                                     </tr>
@@ -1500,6 +1579,7 @@ export const MonthlyAttendanceReport: React.FC = () => {
                                                                                         <td className="p-2.5 font-bold whitespace-nowrap">
                                                                                             {r.date} <span className="text-[10px] text-slate-400 font-normal">({dayName})</span>
                                                                                         </td>
+                                                                                        <td className="p-2.5 text-slate-600 dark:text-slate-300">{r.worksite_name || s.worksite_name || s.location_name || 'Not Recorded'}</td>
                                                                                         <td className="p-2.5 font-medium">{r.shift_name || 'Standard'}</td>
                                                                                         <td className="p-2.5 text-slate-500 font-mono">
                                                                                             {r.shift_start ? `${r.shift_start.slice(0, 5)} - ${r.shift_end.slice(0, 5)}` : '08:00 - 16:00'}
@@ -1538,6 +1618,9 @@ export const MonthlyAttendanceReport: React.FC = () => {
                                                                                                 {r.status || 'Present'}
                                                                                             </span>
                                                                                         </td>
+                                                                                        <td className="p-2.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                                                                                            {r.attendance_application_status || 'Not Applicable'}
+                                                                                        </td>
                                                                                         <td className="p-2.5 text-center">
                                                                                             {isLate && <span className="text-rose-600 font-bold mr-1">+{r.late_minutes}m Late</span>}
                                                                                             {isEarly && <span className="text-amber-600 font-bold">-{r.early_minutes}m Early</span>}
@@ -1545,6 +1628,12 @@ export const MonthlyAttendanceReport: React.FC = () => {
                                                                                         </td>
                                                                                         <td className="p-2.5 text-center font-bold text-amber-600">
                                                                                             {(r.ot_hours || 0) > 0 ? `${Number(r.ot_hours).toFixed(1)}h` : '—'}
+                                                                                        </td>
+                                                                                        <td className="p-2.5 text-center font-bold text-emerald-600">
+                                                                                            {(r.approved_ot_hours || 0) > 0 ? `${Number(r.approved_ot_hours).toFixed(1)}h` : '—'}
+                                                                                        </td>
+                                                                                        <td className="p-2.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                                                                                            {r.overtime_approval_status || ((r.ot_hours || 0) > 0 ? 'Not Applied' : 'No Overtime')}
                                                                                         </td>
                                                                                         <td className="p-2.5 text-slate-500 font-mono uppercase text-[10px]">
                                                                                             {r.source || 'MANUAL'}

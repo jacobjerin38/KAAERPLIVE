@@ -33,6 +33,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     const fetchUserRoleAndPermissions = async (userId: string, roleNameOverride?: string) => {
         try {
             let roleName = roleNameOverride;
+            let resolvedCompId: string | undefined = currentCompanyId || undefined;
 
             if (!roleName) {
                 const { data: profile, error: profileError } = await supabase
@@ -46,7 +47,9 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
                 }
 
                 // Auto-hydrate company_id if not currently active
-                let resolvedCompId = profile?.company_id;
+                if (profile?.company_id) {
+                    resolvedCompId = profile.company_id;
+                }
                 if (!resolvedCompId) {
                     const { data: uca } = await supabase
                         .from('user_company_access')
@@ -86,12 +89,15 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
             // Fetch permissions assigned to this role
             let rolePerms: string[] = [];
 
-            // 1. Try fetching from user_company_access if linked by role_id
-            const { data: userAccess } = await supabase
+            let accessQuery = supabase
                 .from('user_company_access')
                 .select('role_id, roles(id, name, permissions)')
                 .eq('user_id', userId)
-                .maybeSingle();
+                .eq('status', 'active');
+            if (resolvedCompId) {
+                accessQuery = accessQuery.eq('company_id', resolvedCompId);
+            }
+            const { data: userAccess } = await accessQuery.maybeSingle();
 
             if ((userAccess as any)?.roles?.permissions && Array.isArray((userAccess as any).roles.permissions)) {
                 rolePerms = (userAccess as any).roles.permissions;
@@ -108,15 +114,19 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
                 }
             }
 
-            // Fetch per-user permission overrides and merge (additive)
-            const { data: userPerms } = await supabase
+            // Fetch per-user permission overrides (additive grants AND explicit revokes)
+            let userPermQuery = supabase
                 .from('user_permissions')
                 .select('permission, granted')
-                .eq('user_id', userId)
-                .eq('granted', true);
+                .eq('user_id', userId);
+            if (resolvedCompId) {
+                userPermQuery = userPermQuery.or(`company_id.eq.${resolvedCompId},company_id.is.null`);
+            }
+            const { data: userPerms } = await userPermQuery;
 
-            const extraPerms = userPerms?.map((p: any) => p.permission) || [];
-            const merged = Array.from(new Set([...rolePerms, ...extraPerms]));
+            const extraPerms = (userPerms || []).filter((p: any) => p.granted === true).map((p: any) => p.permission);
+            const revokedPerms = new Set((userPerms || []).filter((p: any) => p.granted === false).map((p: any) => p.permission));
+            const merged = Array.from(new Set([...rolePerms, ...extraPerms])).filter((p: string) => !revokedPerms.has(p));
 
             // Set exact permissions assigned to the role (do NOT default to ['*'])
             setPermissions(merged);
@@ -246,7 +256,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
             fetchUserRoleAndPermissions(user.id);
 
             // Update Profile via secure RPC (with backward-compatible fallback)
-            supabase.rpc('rpc_switch_active_company', { p_company_id: companyId }).then(({ error: rpcErr }) => {
+            (supabase as any).rpc('rpc_switch_active_company', { p_company_id: companyId }).then(({ error: rpcErr }: any) => {
                 if (rpcErr) {
                     // Fallback to direct update if RPC is not yet deployed
                     supabase.from('profiles').update({ company_id: companyId }).eq('id', user.id).then(({ error }) => {

@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import {
-    Building2, MapPin, LayoutGrid, Users, Settings, Plus, Check, Edit3, X, Shield, User, Database, GitMerge, PlayCircle, StopCircle, ArrowRight, Bell, Clock, Save, Search, Trash2, Sparkles, Radio, BarChart2, Loader2, KeyRound,
+    Building2, MapPin, LayoutGrid, Users, Settings, Plus, Check, Edit3, X, Shield, User, Database, GitMerge, PlayCircle, StopCircle, ArrowRight, Bell, Clock, Save, Search, Trash2, Sparkles, Radio, BarChart2, Loader2, KeyRound, Mail,
     Banknote, Package, Factory, ShoppingCart, Calendar, Sliders, ShieldCheck, DollarSign, KanbanSquare, FileText, Megaphone, Award, Plane, UserCircle, Briefcase,
     Headphones, MessageSquare, Calculator
 }
     from 'lucide-react';
+import { EmailSettingsView } from './organisation/EmailSettingsView';
 import { PollsView } from './organization/PollsView';
 import { StructureView } from './organization/StructureView';
 import { SurveysView } from './organization/SurveysView';
@@ -2148,6 +2149,7 @@ const ALL_PERMISSIONS = {
         { id: 'hrms.employees.view', label: 'View Employees & Directory' },
         { id: 'hrms.employees.manage', label: 'Manage Employees (Add/Edit/Archive)' },
         { id: 'hrms.attendance.view', label: 'View Attendance Logs' },
+        { id: 'hrms.attendance.approvals.view', label: 'View Attendance & Overtime Approval Statuses' },
         { id: 'hrms.attendance.manage', label: 'Manage Attendance & Overtime' },
         { id: 'hrms.attendance.correction', label: 'Review Attendance Corrections' },
         { id: 'hrms.attendance.roster', label: 'Duty Rosters & Shift Planning' },
@@ -2187,6 +2189,7 @@ const ALL_PERMISSIONS = {
         { id: 'crm.dashboard.view', label: 'View Dashboard & KPIs' },
         { id: 'crm.leads.view', label: 'View Leads' },
         { id: 'crm.leads.manage', label: 'Manage Leads & Status' },
+        { id: 'crm.leads.link', label: 'Link or Create Leads from Opportunities' },
         { id: 'crm.deals.view', label: 'View Deals & Pipeline' },
         { id: 'crm.deals.manage', label: 'Manage Deals & Opportunities' },
         { id: 'crm.contacts.view', label: 'View Customer Contacts' },
@@ -2226,7 +2229,9 @@ const ALL_PERMISSIONS = {
         { id: 'org.workflows.manage', label: 'Manage Multi-Level Workflows' },
         { id: 'org.reminders.manage', label: 'Manage Automated Expiry Reminders' },
         { id: 'org.surveys.manage', label: 'Manage Polls, Surveys & Kudos' },
-        { id: 'org.settings.manage', label: 'Manage System & AI Settings' }
+        { id: 'org.settings.manage', label: 'Manage System & AI Settings' },
+        { id: 'org.email.manage', label: 'Configure Email Server, Templates & Test Emails' },
+        { id: 'org.email.logs.view', label: 'View Email Delivery Logs & Queue' }
     ],
     FINANCE: [
         { id: 'finance.dashboard.view', label: 'View Finance Dashboard' },
@@ -2526,6 +2531,8 @@ export const Organisation: React.FC = () => {
         { id: 'USERS', icon: User, label: 'Users', permission: 'org.users.manage' },
         { id: 'WORKFLOWS', icon: GitMerge, label: 'Workflows', permission: 'org.workflows.manage' },
         { id: 'NOTIFICATIONS', icon: Bell, label: 'Notifications', permission: 'org.settings.manage' },
+        { id: 'EMAIL_SETTINGS', icon: Mail, label: 'Email Configuration', permission: 'org.email.manage' },
+        { id: 'EMAIL_LOGS', icon: FileText, label: 'Email Logs', permission: 'org.email.logs.view' },
         { id: 'REMINDERS', icon: Clock, label: 'Reminders', permission: 'org.settings.manage' },
         { id: 'AI_SETTINGS', icon: Sparkles, label: 'AI Settings', permission: 'org.settings.manage' },
         { id: 'ATT_SETTINGS', icon: Calendar, label: 'Attendance Settings', permission: 'org.settings.manage' },
@@ -3975,6 +3982,12 @@ export const Organisation: React.FC = () => {
                         setSelectedNotificationRoles={setSelectedNotificationRoles}
                         setShowAddNotification={setShowAddNotification}
                     />
+                )}
+                {activeTab === 'EMAIL_SETTINGS' && (
+                    <EmailSettingsView mode="CONFIG" />
+                )}
+                {activeTab === 'EMAIL_LOGS' && (
+                    <EmailSettingsView mode="LOGS" />
                 )}
 
                 {activeTab === 'REMINDERS' && (

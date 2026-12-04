@@ -29,18 +29,23 @@ export const OvertimeReport: React.FC = () => {
 
     const [searchTerm, setSearchTerm] = useState('');
     const [selectedDept, setSelectedDept] = useState<string>('');
+    const [selectedLocation, setSelectedLocation] = useState<string>('');
     const [selectedStatus, setSelectedStatus] = useState<string>('');
     const [selectedOtType, setSelectedOtType] = useState<string>('ALL');
     const [showPrintMenu, setShowPrintMenu] = useState(false);
 
     // Master Data
     const [departments, setDepartments] = useState<any[]>([]);
+    const [locations, setLocations] = useState<any[]>([]);
     const [reportData, setReportData] = useState<any>(null);
     const [companyInfo, setCompanyInfo] = useState<{ name: string; display_name: string; logo_url: string | null } | null>(null);
 
     useEffect(() => {
         if (currentCompanyId) {
             fetchDepartments();
+            supabase.from('locations').select('id, name').eq('company_id', currentCompanyId).order('name').then(({ data }) => {
+                setLocations(data || []);
+            });
             supabase.from('companies').select('name, display_name, logo_url').eq('id', currentCompanyId).maybeSingle().then(({ data }) => {
                 if (data) setCompanyInfo(data);
             });
@@ -51,7 +56,7 @@ export const OvertimeReport: React.FC = () => {
         if (currentCompanyId) {
             fetchReport();
         }
-    }, [currentCompanyId, startDate, endDate, selectedDept, selectedStatus]);
+    }, [currentCompanyId, startDate, endDate, selectedDept, selectedLocation, selectedStatus]);
 
     const fetchDepartments = async () => {
         const { data } = await supabase.from('departments').select('id, name').eq('company_id', currentCompanyId).order('name');
@@ -68,7 +73,8 @@ export const OvertimeReport: React.FC = () => {
                 p_end_date: endDate,
                 p_employee_id: null,
                 p_department_id: selectedDept ? Number(selectedDept) : null,
-                p_approval_status: selectedStatus || null
+                p_approval_status: selectedStatus || null,
+                p_location_id: selectedLocation ? Number(selectedLocation) : null
             });
 
             if (error) throw error;
@@ -110,21 +116,24 @@ export const OvertimeReport: React.FC = () => {
             'Employee Code': r.employee_code || '—',
             'Employee Name': r.employee_name || '—',
             'Department': r.department_name || '—',
+            'Worksite': r.worksite_name || 'Not Recorded',
             'Date': r.date,
             'Shift': r.shift_name || 'Standard',
             'Scheduled Start': r.scheduled_start || '08:00',
             'Scheduled End': r.scheduled_end || '16:00',
             'Check In': r.check_in ? new Date(r.check_in).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—',
             'Check Out': r.check_out ? new Date(r.check_out).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—',
+            'Attendance Status': r.attendance_status || 'Present',
             'Total Worked Hours': Number(r.total_worked_hours || 0).toFixed(1),
             'Regular Hours': r.regular_hours || 8,
             'Raw OT Hours': Number(r.raw_ot_hours || 0).toFixed(1),
             'Eligible OT Hours': Number(r.eligible_ot_hours || 0).toFixed(1),
+            'Approved OT Hours': Number(r.approved_ot_hours_display ?? 0).toFixed(1),
             'OT Type': r.ot_type || 'Regular Day OT',
             'Multiplier': `${r.multiplier || 1.5}x`,
             'Estimated OT Amount (QAR)': r.estimated_ot_amount || 0,
-            'Approval Status': r.final_approval_status || 'Approved',
-            'Approver': r.approver_name || '—',
+            'OT Approval Status': r.ot_approval_status || r.final_approval_status || 'Not Applied',
+            'Approver': r.pending_approver_name || r.approver_name || '—',
             'Approved At': r.approved_at ? new Date(r.approved_at).toLocaleDateString() : '—',
             'Remarks': r.ot_reason || '—'
         }));
@@ -154,6 +163,39 @@ export const OvertimeReport: React.FC = () => {
         a.download = `Overtime_Report_${startDate}_to_${endDate}.xlsx`;
         a.click();
         URL.revokeObjectURL(url);
+    };
+
+    const handleExportCSV = () => {
+        if (!filteredRecords.length) return alert('No overtime records to export.');
+        const headers = [
+            'Employee Code', 'Employee Name', 'Department', 'Worksite', 'Date', 'Shift',
+            'Attendance Status', 'Worked Hours', 'Eligible OT Hours', 'Approved OT Hours',
+            'OT Type', 'Est. Amount (QAR)', 'OT Approval Status', 'Approver', 'Remarks'
+        ];
+        const rows = filteredRecords.map((r: any) => [
+            `"${r.employee_code || ''}"`,
+            `"${r.employee_name || ''}"`,
+            `"${r.department_name || ''}"`,
+            `"${r.worksite_name || 'Not Recorded'}"`,
+            r.date,
+            `"${r.shift_name || 'Standard'}"`,
+            `"${r.attendance_status || 'Present'}"`,
+            Number(r.total_worked_hours || 0).toFixed(1),
+            Number(r.eligible_ot_hours || 0).toFixed(1),
+            Number(r.approved_ot_hours_display ?? 0).toFixed(1),
+            `"${r.ot_type || 'Regular Day OT'}"`,
+            r.estimated_ot_amount || 0,
+            `"${r.ot_approval_status || r.final_approval_status || 'Not Applied'}"`,
+            `"${r.pending_approver_name || r.approver_name || ''}"`,
+            `"${String(r.ot_reason || '').replace(/"/g, '""')}"`
+        ].join(','));
+        const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows].join('\n');
+        const link = document.createElement('a');
+        link.setAttribute('href', encodeURI(csvContent));
+        link.setAttribute('download', `Overtime_Report_${startDate}_to_${endDate}.csv`);
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
     };
 
     // ==========================================
@@ -232,15 +274,16 @@ export const OvertimeReport: React.FC = () => {
                                 <th style="width: 25px;">#</th>
                                 <th>Employee</th>
                                 <th>Department</th>
+                                <th>Worksite</th>
                                 <th>Date</th>
                                 <th>Shift</th>
                                 <th>Actual In / Out</th>
                                 <th style="text-align: center;">Worked</th>
-                                <th style="text-align: center;">Raw OT</th>
                                 <th style="text-align: center;">Eligible OT</th>
+                                <th style="text-align: center;">Appr OT</th>
                                 <th>OT Type</th>
                                 <th style="text-align: right;">Est. Pay</th>
-                                <th style="text-align: center;">Status</th>
+                                <th style="text-align: center;">OT Approval</th>
                                 <th>Approver / Reason</th>
                             </tr>
                         </thead>
@@ -249,11 +292,12 @@ export const OvertimeReport: React.FC = () => {
                                 const inTime = r.check_in ? new Date(r.check_in).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—';
                                 const outTime = r.check_out ? new Date(r.check_out).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—';
                                 const dayName = new Date(r.date).toLocaleDateString('en-US', { weekday: 'short' });
-                                
+                                const otStatus = r.ot_approval_status || r.final_approval_status || 'Not Applied';
+
                                 const statusClass = 
-                                    r.final_approval_status === 'Approved' ? 'badge-approved' :
-                                    r.final_approval_status === 'Pending' ? 'badge-pending' :
-                                    r.final_approval_status === 'Rejected' ? 'badge-rejected' : 'badge-default';
+                                    otStatus === 'Approved' ? 'badge-approved' :
+                                    otStatus === 'Pending Approval' || otStatus === 'Pending' ? 'badge-pending' :
+                                    otStatus === 'Rejected' ? 'badge-rejected' : 'badge-default';
 
                                 const otTypeClass = 
                                     r.ot_type === 'Holiday OT' ? 'badge-ot-holiday' :
@@ -267,6 +311,7 @@ export const OvertimeReport: React.FC = () => {
                                             <div style="font-size: 7pt; color: #64748b; font-family: monospace;">${r.employee_code || ''}</div>
                                         </td>
                                         <td style="color: #334155;">${r.department_name || '—'}</td>
+                                        <td style="color: #334155; font-weight: 600;">${r.worksite_name || 'Not Recorded'}</td>
                                         <td style="white-space: nowrap; font-weight: 600;">
                                             ${r.date} <span style="font-size: 6.5pt; color: #64748b;">(${dayName})</span>
                                         </td>
@@ -281,9 +326,11 @@ export const OvertimeReport: React.FC = () => {
                                             <div>Out: ${outTime}</div>
                                         </td>
                                         <td style="text-align: center; font-weight: 600;">${Number(r.total_worked_hours || 0).toFixed(1)}h</td>
-                                        <td style="text-align: center; color: #64748b;">${Number(r.raw_ot_hours || 0).toFixed(1)}h</td>
                                         <td style="text-align: center; font-weight: 800; color: #b45309; background: #fffbeb;">
                                             ${Number(r.eligible_ot_hours || 0).toFixed(1)}h
+                                        </td>
+                                        <td style="text-align: center; font-weight: 800; color: #047857; background: #ecfdf5;">
+                                            ${Number(r.approved_ot_hours_display ?? 0).toFixed(1)}h
                                         </td>
                                         <td>
                                             <span class="badge ${otTypeClass}">
@@ -294,10 +341,10 @@ export const OvertimeReport: React.FC = () => {
                                             ${formatQar(r.estimated_ot_amount)}
                                         </td>
                                         <td style="text-align: center;">
-                                            <span class="badge ${statusClass}">${r.final_approval_status || 'Approved'}</span>
+                                            <span class="badge ${statusClass}">${otStatus}</span>
                                         </td>
                                         <td style="font-size: 7pt; color: #475569;">
-                                            <div>${r.approver_name || '—'}</div>
+                                            <div>${r.pending_approver_name || r.approver_name || '—'}</div>
                                             ${r.ot_reason ? `<div style="font-style: italic; color: #64748b;">${r.ot_reason}</div>` : ''}
                                         </td>
                                     </tr>
@@ -305,7 +352,7 @@ export const OvertimeReport: React.FC = () => {
                             }).join('')}
                             ${recordsToPrint.length === 0 ? `
                                 <tr>
-                                    <td colspan="13" style="text-align: center; padding: 16px; color: #64748b;">
+                                    <td colspan="14" style="text-align: center; padding: 16px; color: #64748b;">
                                         No overtime records found for this period and filter selection.
                                     </td>
                                 </tr>
@@ -680,7 +727,7 @@ export const OvertimeReport: React.FC = () => {
             </div>
 
             {/* Filter Bar */}
-            <div className="no-print bg-slate-50 dark:bg-zinc-900/60 p-4 rounded-2xl border border-slate-200 dark:border-zinc-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="no-print bg-slate-50 dark:bg-zinc-900/60 p-4 rounded-2xl border border-slate-200 dark:border-zinc-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
                 <div className="relative">
                     <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
                     <input
@@ -702,6 +749,15 @@ export const OvertimeReport: React.FC = () => {
                 </select>
 
                 <select
+                    value={selectedLocation}
+                    onChange={(e) => setSelectedLocation(e.target.value)}
+                    className="p-2 bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 rounded-xl text-xs font-semibold outline-none"
+                >
+                    <option value="">All Worksites / Locations</option>
+                    {locations.map(l => <option key={l.id} value={l.id}>{l.name}</option>)}
+                </select>
+
+                <select
                     value={selectedOtType}
                     onChange={(e) => setSelectedOtType(e.target.value)}
                     className="p-2 bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 rounded-xl text-xs font-semibold outline-none"
@@ -712,17 +768,30 @@ export const OvertimeReport: React.FC = () => {
                     <option value="Holiday OT">Holiday OT (2.0x)</option>
                 </select>
 
-                <select
-                    value={selectedStatus}
-                    onChange={(e) => setSelectedStatus(e.target.value)}
-                    className="p-2 bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 rounded-xl text-xs font-semibold outline-none"
-                >
-                    <option value="">All Approval Statuses</option>
-                    <option value="Approved">Approved</option>
-                    <option value="Pending">Pending</option>
-                    <option value="Rejected">Rejected</option>
-                    <option value="Not Required">Not Required</option>
-                </select>
+                <div className="flex gap-2">
+                    <select
+                        value={selectedStatus}
+                        onChange={(e) => setSelectedStatus(e.target.value)}
+                        className="flex-1 p-2 bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 rounded-xl text-xs font-semibold outline-none"
+                    >
+                        <option value="">All Approval Statuses</option>
+                        <option value="Approved">Approved</option>
+                        <option value="Partially Approved">Partially Approved</option>
+                        <option value="Pending">Pending</option>
+                        <option value="Returned for Correction">Returned for Correction</option>
+                        <option value="Rejected">Rejected</option>
+                        <option value="Cancelled">Cancelled</option>
+                        <option value="Not Applied">Not Applied</option>
+                    </select>
+                    <button
+                        type="button"
+                        onClick={handleExportCSV}
+                        className="px-2.5 py-2 bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 hover:border-emerald-400 rounded-xl text-xs font-bold text-slate-700 dark:text-slate-200"
+                        title="Export CSV"
+                    >
+                        CSV
+                    </button>
+                </div>
             </div>
 
             {/* Summary KPI Cards */}
@@ -838,15 +907,17 @@ export const OvertimeReport: React.FC = () => {
                                 <tr className="bg-slate-100/70 dark:bg-zinc-800 text-slate-600 dark:text-slate-300 font-bold uppercase border-b border-slate-200 dark:border-zinc-700">
                                     <th className="p-3">Employee</th>
                                     <th className="p-3">Department</th>
+                                    <th className="p-3">Worksite</th>
                                     <th className="p-3">Date</th>
                                     <th className="p-3">Shift & Hours</th>
                                     <th className="p-3 font-mono">Actual In / Out</th>
                                     <th className="p-3 text-center">Worked</th>
                                     <th className="p-3 text-center">Raw OT</th>
                                     <th className="p-3 text-center text-amber-500 font-black">Eligible OT</th>
+                                    <th className="p-3 text-center text-emerald-600 font-black">Appr OT</th>
                                     <th className="p-3">OT Type</th>
                                     <th className="p-3 text-right">Est. Pay</th>
-                                    <th className="p-3 text-center">Approval Status</th>
+                                    <th className="p-3 text-center">OT Approval Status</th>
                                     <th className="p-3">Approver / Reason</th>
                                 </tr>
                             </thead>
@@ -858,6 +929,15 @@ export const OvertimeReport: React.FC = () => {
                                             <div className="text-[11px] text-slate-400 font-mono">{r.employee_code}</div>
                                         </td>
                                         <td className="p-3 font-medium text-slate-600 dark:text-slate-300">{r.department_name}</td>
+                                        <td className="p-3">
+                                            <span className={`px-2 py-0.5 rounded-lg text-[11px] font-semibold ${
+                                                !r.worksite_name || r.worksite_name === 'Not Recorded'
+                                                    ? 'bg-slate-100 text-slate-400 dark:bg-zinc-800'
+                                                    : 'bg-amber-50 text-amber-700 dark:bg-amber-900/20 dark:text-amber-300'
+                                            }`}>
+                                                {r.worksite_name || 'Not Recorded'}
+                                            </span>
+                                        </td>
                                         <td className="p-3 font-bold whitespace-nowrap">
                                             {r.date} <span className="text-[10px] text-slate-400 font-normal">({new Date(r.date).toLocaleDateString('en-US', { weekday: 'short' })})</span>
                                         </td>
@@ -876,6 +956,9 @@ export const OvertimeReport: React.FC = () => {
                                         <td className="p-3 text-center font-black text-amber-500 bg-amber-50/50 dark:bg-amber-950/20 rounded-lg">
                                             {Number(r.eligible_ot_hours || 0).toFixed(1)}h
                                         </td>
+                                        <td className="p-3 text-center font-black text-emerald-600 bg-emerald-50/50 dark:bg-emerald-950/20 rounded-lg">
+                                            {Number(r.approved_ot_hours_display ?? 0).toFixed(1)}h
+                                        </td>
                                         <td className="p-3">
                                             <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
                                                 r.ot_type === 'Holiday OT' ? 'bg-rose-50 text-rose-600 dark:bg-rose-950/30' :
@@ -890,16 +973,17 @@ export const OvertimeReport: React.FC = () => {
                                         </td>
                                         <td className="p-3 text-center">
                                             <span className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border ${
-                                                r.final_approval_status === 'Approved' ? 'bg-emerald-50 text-emerald-600 border-emerald-200 dark:bg-emerald-950/20' :
-                                                r.final_approval_status === 'Pending' ? 'bg-amber-50 text-amber-600 border-amber-200 dark:bg-amber-950/20' :
-                                                r.final_approval_status === 'Rejected' ? 'bg-rose-50 text-rose-600 border-rose-200 dark:bg-rose-950/20' :
+                                                (r.ot_approval_status || r.final_approval_status) === 'Approved' ? 'bg-emerald-50 text-emerald-600 border-emerald-200 dark:bg-emerald-950/20' :
+                                                (r.ot_approval_status || r.final_approval_status) === 'Partially Approved' ? 'bg-sky-50 text-sky-600 border-sky-200 dark:bg-sky-950/20' :
+                                                (r.ot_approval_status || r.final_approval_status) === 'Pending Approval' || r.final_approval_status === 'Pending' ? 'bg-amber-50 text-amber-600 border-amber-200 dark:bg-amber-950/20' :
+                                                (r.ot_approval_status || r.final_approval_status) === 'Rejected' ? 'bg-rose-50 text-rose-600 border-rose-200 dark:bg-rose-950/20' :
                                                 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-zinc-800'
                                             }`}>
-                                                {r.final_approval_status}
+                                                {r.ot_approval_status || r.final_approval_status}
                                             </span>
                                         </td>
                                         <td className="p-3 text-slate-500 text-[11px]">
-                                            <div>{r.approver_name || '—'}</div>
+                                            <div>{r.pending_approver_name || r.approver_name || '—'}</div>
                                             {r.ot_reason && <div className="text-[10px] text-slate-400 italic truncate max-w-[140px]">{r.ot_reason}</div>}
                                         </td>
                                     </tr>

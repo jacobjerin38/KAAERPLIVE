@@ -29,6 +29,7 @@ export const LateEarlyReport: React.FC = () => {
 
     const [searchTerm, setSearchTerm] = useState('');
     const [selectedDept, setSelectedDept] = useState<string>('');
+    const [selectedLocation, setSelectedLocation] = useState<string>('');
     const [modeToggle, setModeToggle] = useState<'BOTH' | 'LATE_ONLY' | 'EARLY_ONLY'>('BOTH');
     const [minLateMinutes, setMinLateMinutes] = useState<number>(0);
     const [minEarlyMinutes, setMinEarlyMinutes] = useState<number>(0);
@@ -37,12 +38,16 @@ export const LateEarlyReport: React.FC = () => {
 
     // Master Data
     const [departments, setDepartments] = useState<any[]>([]);
+    const [locations, setLocations] = useState<any[]>([]);
     const [reportData, setReportData] = useState<any>(null);
     const [companyInfo, setCompanyInfo] = useState<{ name: string; display_name: string; logo_url: string | null } | null>(null);
 
     useEffect(() => {
         if (currentCompanyId) {
             fetchDepartments();
+            supabase.from('locations').select('id, name').eq('company_id', currentCompanyId).order('name').then(({ data }) => {
+                setLocations(data || []);
+            });
             supabase.from('companies').select('name, display_name, logo_url').eq('id', currentCompanyId).maybeSingle().then(({ data }) => {
                 if (data) setCompanyInfo(data);
             });
@@ -53,7 +58,7 @@ export const LateEarlyReport: React.FC = () => {
         if (currentCompanyId) {
             fetchReport();
         }
-    }, [currentCompanyId, startDate, endDate, selectedDept]);
+    }, [currentCompanyId, startDate, endDate, selectedDept, selectedLocation]);
 
     const fetchDepartments = async () => {
         const { data } = await supabase.from('departments').select('id, name').eq('company_id', currentCompanyId).order('name');
@@ -69,7 +74,10 @@ export const LateEarlyReport: React.FC = () => {
                 p_start_date: startDate,
                 p_end_date: endDate,
                 p_employee_id: null,
-                p_department_id: selectedDept ? Number(selectedDept) : null
+                p_department_id: selectedDept ? Number(selectedDept) : null,
+                p_min_late_minutes: 0,
+                p_min_early_minutes: 0,
+                p_location_id: selectedLocation ? Number(selectedLocation) : null
             });
 
             if (error) throw error;
@@ -131,6 +139,7 @@ export const LateEarlyReport: React.FC = () => {
             'Employee Code': r.employee_code || '—',
             'Employee Name': r.employee_name || '—',
             'Department': r.department_name || '—',
+            'Worksite': r.worksite_name || 'Not Recorded',
             'Date': r.date,
             'Shift': r.shift_name || 'Standard',
             'Overnight Shift': r.is_overnight ? 'Yes' : 'No',
@@ -141,6 +150,7 @@ export const LateEarlyReport: React.FC = () => {
             'Late Arrival (Minutes)': r.computed_late_minutes || 0,
             'Early Departure (Minutes)': r.computed_early_minutes || 0,
             'Total Worked Hours': Number(r.total_worked_hours || 0).toFixed(1),
+            'Application Approval Status': r.attendance_application_status || 'Not Applicable',
             'Punch Source': r.punch_source || 'MANUAL',
             'Remarks / Reason': r.edit_reason || '—'
         }));
@@ -150,6 +160,7 @@ export const LateEarlyReport: React.FC = () => {
             'Employee Code': es.employee_code,
             'Employee Name': es.employee_name,
             'Department': es.department_name,
+            'Worksite': es.worksite_name || 'Not Recorded',
             'Late Occurrences': es.late_occurrences,
             'Total Late Minutes': es.total_late_minutes,
             'Early Occurrences': es.early_occurrences,
@@ -171,6 +182,35 @@ export const LateEarlyReport: React.FC = () => {
         a.download = `Late_Early_Report_${startDate}_to_${endDate}.xlsx`;
         a.click();
         URL.revokeObjectURL(url);
+    };
+
+    const handleExportCSV = () => {
+        if (!filteredRecords.length) return alert('No incident records to export.');
+        const headers = [
+            'Employee Code', 'Employee Name', 'Department', 'Worksite', 'Date', 'Shift',
+            'Late Mins', 'Early Out Mins', 'Worked Hours', 'App Approval', 'Source', 'Remarks'
+        ];
+        const rows = filteredRecords.map((r: any) => [
+            `"${r.employee_code || ''}"`,
+            `"${r.employee_name || ''}"`,
+            `"${r.department_name || ''}"`,
+            `"${r.worksite_name || 'Not Recorded'}"`,
+            r.date,
+            `"${r.shift_name || 'Standard'}"`,
+            r.computed_late_minutes || 0,
+            r.computed_early_minutes || 0,
+            Number(r.total_worked_hours || 0).toFixed(1),
+            `"${r.attendance_application_status || 'Not Applicable'}"`,
+            `"${r.punch_source || 'MANUAL'}"`,
+            `"${String(r.edit_reason || '').replace(/"/g, '""')}"`
+        ].join(','));
+        const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows].join('\n');
+        const link = document.createElement('a');
+        link.setAttribute('href', encodeURI(csvContent));
+        link.setAttribute('download', `Late_Early_Report_${startDate}_to_${endDate}.csv`);
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
     };
 
     // ==========================================
@@ -213,6 +253,7 @@ export const LateEarlyReport: React.FC = () => {
                                 <th style="width: 25px;">#</th>
                                 <th>Employee</th>
                                 <th>Department</th>
+                                <th>Worksite</th>
                                 <th style="text-align: center; color: #b91c1c;">Late Incidents</th>
                                 <th style="text-align: center; color: #b91c1c;">Total Late (mins)</th>
                                 <th style="text-align: center; color: #b45309;">Early Out Incidents</th>
@@ -228,6 +269,7 @@ export const LateEarlyReport: React.FC = () => {
                                         <div style="font-size: 7pt; color: #64748b; font-family: monospace;">${es.employee_code}</div>
                                     </td>
                                     <td style="color: #334155;">${es.department_name}</td>
+                                    <td style="color: #334155; font-weight: 600;">${es.worksite_name || 'Not Recorded'}</td>
                                     <td style="text-align: center; font-weight: bold; color: #b91c1c;">${es.late_occurrences || 0}</td>
                                     <td style="text-align: center; font-weight: 800; color: #b91c1c; background: #fef2f2;">${es.total_late_minutes || 0}m</td>
                                     <td style="text-align: center; font-weight: bold; color: #b45309;">${es.early_occurrences || 0}</td>
@@ -255,6 +297,7 @@ export const LateEarlyReport: React.FC = () => {
                                 <th style="width: 25px;">#</th>
                                 <th>Employee</th>
                                 <th>Department</th>
+                                <th>Worksite</th>
                                 <th>Date</th>
                                 <th>Shift</th>
                                 <th style="font-family: monospace;">Scheduled</th>
@@ -262,6 +305,7 @@ export const LateEarlyReport: React.FC = () => {
                                 <th style="text-align: center; color: #b91c1c;">Late Duration</th>
                                 <th style="text-align: center; color: #b45309;">Early Departure</th>
                                 <th style="text-align: center;">Worked</th>
+                                <th>App Approval</th>
                                 <th>Source</th>
                                 <th>Remarks / Reason</th>
                             </tr>
@@ -283,6 +327,7 @@ export const LateEarlyReport: React.FC = () => {
                                             <div style="font-size: 7pt; color: #64748b; font-family: monospace;">${r.employee_code || ''}</div>
                                         </td>
                                         <td style="color: #334155;">${r.department_name || '—'}</td>
+                                        <td style="color: #334155; font-weight: 600;">${r.worksite_name || 'Not Recorded'}</td>
                                         <td style="white-space: nowrap; font-weight: 600;">
                                             ${r.date} <span style="font-size: 6.5pt; color: #64748b;">(${dayName})</span>
                                         </td>
@@ -304,6 +349,7 @@ export const LateEarlyReport: React.FC = () => {
                                             ${isEarly ? `<span class="badge badge-early">-${r.computed_early_minutes}m</span>` : '<span style="color: #cbd5e1;">—</span>'}
                                         </td>
                                         <td style="text-align: center; font-weight: 600;">${Number(r.total_worked_hours || 0).toFixed(1)}h</td>
+                                        <td style="font-size: 7pt; font-weight: 600;">${r.attendance_application_status || 'Not Applicable'}</td>
                                         <td style="font-family: monospace; font-size: 6.5pt; color: #64748b; text-transform: uppercase;">
                                             ${r.punch_source || 'MANUAL'}
                                         </td>
@@ -315,7 +361,7 @@ export const LateEarlyReport: React.FC = () => {
                             }).join('')}
                             ${recordsToPrint.length === 0 ? `
                                 <tr>
-                                    <td colspan="12" style="text-align: center; padding: 16px; color: #64748b;">
+                                    <td colspan="14" style="text-align: center; padding: 16px; color: #64748b;">
                                         No late arrival or early departure incidents found for this period and filter selection.
                                     </td>
                                 </tr>
@@ -615,6 +661,13 @@ export const LateEarlyReport: React.FC = () => {
                     </button>
 
                     <button
+                        onClick={handleExportCSV}
+                        className="px-3.5 py-2.5 bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 hover:border-emerald-400 text-slate-700 dark:text-slate-200 rounded-xl text-sm font-bold shadow-sm transition-all flex items-center gap-2"
+                    >
+                        <Download className="w-4 h-4 text-emerald-600" /> CSV
+                    </button>
+
+                    <button
                         onClick={handleExportExcel}
                         className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-sm font-bold shadow-lg shadow-emerald-500/20 transition-all flex items-center gap-2"
                     >
@@ -686,7 +739,7 @@ export const LateEarlyReport: React.FC = () => {
             </div>
 
             {/* Filter Bar */}
-            <div className="no-print bg-slate-50 dark:bg-zinc-900/60 p-4 rounded-2xl border border-slate-200 dark:border-zinc-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+            <div className="no-print bg-slate-50 dark:bg-zinc-900/60 p-4 rounded-2xl border border-slate-200 dark:border-zinc-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
                 <div className="relative">
                     <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
                     <input
@@ -705,6 +758,15 @@ export const LateEarlyReport: React.FC = () => {
                 >
                     <option value="">All Departments</option>
                     {departments.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
+                </select>
+
+                <select
+                    value={selectedLocation}
+                    onChange={(e) => setSelectedLocation(e.target.value)}
+                    className="p-2 bg-white dark:bg-zinc-800 border border-slate-200 dark:border-zinc-700 rounded-xl text-xs font-semibold outline-none"
+                >
+                    <option value="">All Worksites</option>
+                    {locations.map(l => <option key={l.id} value={l.id}>{l.name}</option>)}
                 </select>
 
                 {/* Mode Toggle */}
@@ -835,6 +897,7 @@ export const LateEarlyReport: React.FC = () => {
                                 <tr className="bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-slate-300 font-bold uppercase border-b border-slate-200 dark:border-zinc-700">
                                     <th className="p-2.5">Employee</th>
                                     <th className="p-2.5">Department</th>
+                                    <th className="p-2.5">Worksite</th>
                                     <th className="p-2.5 text-center text-rose-600">Late Incidents</th>
                                     <th className="p-2.5 text-center text-rose-600 font-black">Total Late (mins)</th>
                                     <th className="p-2.5 text-center text-amber-600">Early Out Incidents</th>
@@ -848,6 +911,7 @@ export const LateEarlyReport: React.FC = () => {
                                             {es.employee_name} <span className="text-[10px] text-slate-400 font-mono">({es.employee_code})</span>
                                         </td>
                                         <td className="p-2.5 font-medium text-slate-600 dark:text-slate-300">{es.department_name}</td>
+                                        <td className="p-2.5 font-medium text-slate-600 dark:text-slate-300">{es.worksite_name || 'Not Recorded'}</td>
                                         <td className="p-2.5 text-center font-bold text-rose-600">{es.late_occurrences || 0}</td>
                                         <td className="p-2.5 text-center font-black text-rose-600 bg-rose-50/50 dark:bg-rose-950/20 rounded-lg">
                                             {es.total_late_minutes || 0}m
@@ -891,6 +955,7 @@ export const LateEarlyReport: React.FC = () => {
                                 <tr className="bg-slate-100/70 dark:bg-zinc-800 text-slate-600 dark:text-slate-300 font-bold uppercase border-b border-slate-200 dark:border-zinc-700">
                                     <th className="p-3">Employee</th>
                                     <th className="p-3">Department</th>
+                                    <th className="p-3">Worksite</th>
                                     <th className="p-3">Date</th>
                                     <th className="p-3">Shift</th>
                                     <th className="p-3 font-mono">Scheduled</th>
@@ -898,6 +963,7 @@ export const LateEarlyReport: React.FC = () => {
                                     <th className="p-3 text-center text-rose-600 font-black">Late Duration</th>
                                     <th className="p-3 text-center text-amber-600 font-black">Early Departure</th>
                                     <th className="p-3 text-center">Worked Hours</th>
+                                    <th className="p-3">App Approval</th>
                                     <th className="p-3">Source</th>
                                     <th className="p-3">Remarks</th>
                                 </tr>
@@ -914,6 +980,15 @@ export const LateEarlyReport: React.FC = () => {
                                                 <div className="text-[11px] text-slate-400 font-mono">{r.employee_code}</div>
                                             </td>
                                             <td className="p-3 font-medium text-slate-600 dark:text-slate-300">{r.department_name}</td>
+                                            <td className="p-3">
+                                                <span className={`px-2 py-0.5 rounded-lg text-[11px] font-semibold ${
+                                                    !r.worksite_name || r.worksite_name === 'Not Recorded'
+                                                        ? 'bg-slate-100 text-slate-400 dark:bg-zinc-800'
+                                                        : 'bg-amber-50 text-amber-700 dark:bg-amber-900/20 dark:text-amber-300'
+                                                }`}>
+                                                    {r.worksite_name || 'Not Recorded'}
+                                                </span>
+                                            </td>
                                             <td className="p-3 font-bold whitespace-nowrap">
                                                 {r.date} <span className="text-[10px] text-slate-400 font-normal">({new Date(r.date).toLocaleDateString('en-US', { weekday: 'short' })})</span>
                                             </td>
@@ -944,6 +1019,9 @@ export const LateEarlyReport: React.FC = () => {
                                             </td>
                                             <td className="p-3 text-center font-bold text-slate-700 dark:text-slate-300">
                                                 {Number(r.total_worked_hours || 0).toFixed(1)}h
+                                            </td>
+                                            <td className="p-3 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                                                {r.attendance_application_status || 'Not Applicable'}
                                             </td>
                                             <td className="p-3 font-mono uppercase text-[10px] text-slate-500">{r.punch_source || 'MANUAL'}</td>
                                             <td className="p-3 text-slate-400 italic text-[11px] truncate max-w-[150px]" title={r.edit_reason || ''}>

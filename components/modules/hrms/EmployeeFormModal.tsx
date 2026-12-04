@@ -721,6 +721,13 @@ export const EmployeeFormModal: React.FC<EmployeeFormModalProps> = ({
                                         </select>
                                     </div>
                                     <div className="space-y-2">
+                                        <label className="text-[10px] uppercase font-bold text-slate-400 tracking-wider">Primary Worksite / Location</label>
+                                        <select name="location_id" value={formData.location_id} onChange={handleChange} className="w-full bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl p-3 text-sm outline-none">
+                                            <option value="">Select Worksite / Location</option>
+                                            {locations.map(l => <option key={l.id} value={l.id}>{l.name}</option>)}
+                                        </select>
+                                    </div>
+                                    <div className="space-y-2">
                                         <label className="text-[10px] uppercase font-bold text-slate-400 tracking-wider">Reporting Manager</label>
                                         <select
                                             name="reporting_manager_id"
