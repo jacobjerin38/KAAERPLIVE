@@ -1318,27 +1318,51 @@ export class WorkflowEngine {
                         }
                     }
 
-                    if (syncOk && mpReq.company_id) {
-                        await (supabase as any).rpc('rpc_recalculate_attendance_shift_rules', {
-                            p_company_id: mpReq.company_id,
-                            p_start_date: mpReq.request_date,
-                            p_end_date: mpReq.request_date,
-                        });
-                    }
+                    if (syncOk) {
+                        await (supabase as any)
+                            .from('missed_punch_requests')
+                            .update({
+                                status: dbStatus,
+                                reviewed_by: extra?.actorEmpId || null,
+                                reviewed_at: nowIso,
+                                review_notes: extra?.comment || null,
+                                attendance_sync_status: 'SYNCED',
+                                attendance_sync_note: null,
+                            })
+                            .eq('id', entityId);
 
-                    await (supabase as any)
-                        .from('missed_punch_requests')
-                        .update({
-                            status: dbStatus,
-                            reviewed_by: extra?.actorEmpId || null,
-                            reviewed_at: nowIso,
-                            review_notes: extra?.comment || null,
-                            attendance_sync_status: syncOk ? 'SYNCED' : 'PENDING_AUTHORIZED_CORRECTION',
-                            attendance_sync_note: syncOk
-                                ? null
-                                : syncErrMsg || 'Attendance sync deferred for authorized review.',
-                        })
-                        .eq('id', entityId);
+                        if (mpReq.company_id) {
+                            await (supabase as any).rpc('rpc_recalculate_attendance_shift_rules', {
+                                p_company_id: mpReq.company_id,
+                                p_start_date: mpReq.request_date,
+                                p_end_date: mpReq.request_date,
+                            });
+                        }
+
+                        // Ensure approved missed-punch day always reads Present with 0 late even if single punch
+                        await (supabase as any)
+                            .from('attendance')
+                            .update({
+                                status: 'Present',
+                                late_minutes: 0,
+                                early_minutes: 0,
+                            })
+                            .eq('employee_id', mpReq.employee_id)
+                            .eq('date', mpReq.request_date);
+                    } else {
+                        await (supabase as any)
+                            .from('missed_punch_requests')
+                            .update({
+                                status: dbStatus,
+                                reviewed_by: extra?.actorEmpId || null,
+                                reviewed_at: nowIso,
+                                review_notes: extra?.comment || null,
+                                attendance_sync_status: 'PENDING_AUTHORIZED_CORRECTION',
+                                attendance_sync_note:
+                                    syncErrMsg || 'Attendance sync deferred for authorized review.',
+                            })
+                            .eq('id', entityId);
+                    }
                 }
             } else {
                 await (supabase as any)

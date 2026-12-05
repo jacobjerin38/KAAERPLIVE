@@ -57,6 +57,7 @@ import {
     approvalBadgeClass,
     mapAttendanceApplicationStatus,
     mapOvertimeApprovalStatus,
+    resolveEffectiveAttendanceState,
 } from '../shared/attendanceApprovalUtils';
 // Reusing some components/styles from HRMS for consistency, but tailor for ESSP
 
@@ -1857,7 +1858,7 @@ export const ESSP: React.FC = () => {
             const todayStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Qatar' });
 
             try {
-                const [attRes, leavesRes, holidaysRes, mpRes, otRes, orgSetRes, rosterRes, lockState] = await Promise.all([
+                const [attRes, leavesRes, holidaysRes, mpRes, otRes, orgSetRes, attSetRes, shiftRes, rosterRes, lockState] = await Promise.all([
                     supabase.from('attendance')
                         .select('*')
                         .eq('employee_id', currentEmployee.id)
@@ -1890,11 +1891,18 @@ export const ESSP: React.FC = () => {
                         .lte('request_date', endOfMonth)
                         .order('created_at', { ascending: false }),
                     (supabase as any).from('org_attendance_settings')
-                        .select('default_weekly_off_days')
+                        .select('default_weekly_off_days, saturday_short_day_enabled, saturday_start_time, saturday_end_time, saturday_working_hours')
                         .eq('company_id', currentEmployee.company_id)
                         .maybeSingle(),
+                    (supabase as any).from('attendance_settings')
+                        .select('grace_minutes_late')
+                        .eq('company_id', currentEmployee.company_id)
+                        .maybeSingle(),
+                    currentEmployee.shift_timing_id
+                        ? (supabase as any).from('org_shift_timings').select('id, name, start_time, end_time, grace_period_minutes, is_overnight').eq('id', currentEmployee.shift_timing_id).maybeSingle()
+                        : (supabase as any).from('org_shift_timings').select('id, name, start_time, end_time, grace_period_minutes, is_overnight').eq('company_id', currentEmployee.company_id).order('id', { ascending: true }).limit(1).maybeSingle(),
                     supabase.from('duty_roster')
-                        .select('date, shift:org_shift_timings(name, weekly_off_days), worksite:locations!worksite_id(name)')
+                        .select('date, shift:org_shift_timings(name, start_time, end_time, grace_period_minutes, is_overnight, weekly_off_days), worksite:locations!worksite_id(name)')
                         .eq('company_id', currentEmployee.company_id)
                         .eq('employee_id', currentEmployee.id)
                         .gte('date', startOfMonth)
@@ -1908,6 +1916,10 @@ export const ESSP: React.FC = () => {
                     .split(',')
                     .map(Number)
                     .filter((n: number) => !isNaN(n));
+                const satShortEnabled = Boolean(orgSetRes.data?.saturday_short_day_enabled);
+                const satStartTime = orgSetRes.data?.saturday_start_time || '09:00:00';
+                const companyGraceMins = Number(attSetRes.data?.grace_minutes_late ?? 15);
+                const defaultEmpShift = shiftRes.data || null;
 
                 const rosterMap: Record<string, any> = {};
                 (rosterRes.data || []).forEach((r: any) => { rosterMap[r.date] = r; });
@@ -1960,18 +1972,45 @@ export const ESSP: React.FC = () => {
                         : companyOffDays;
 
                     const leaveMatch = leavesList.find((l: any) => dateKey >= l.start_date && dateKey <= l.end_date);
+                    const mpForDay = mpm[dateKey] || null;
+                    const isHoliday = Boolean(holidaysMap[dateKey]);
+                    const isWeekend = effectiveOffDays.includes(dayOfWeek);
+                    const dayShift = rosterDay?.shift || defaultEmpShift;
+                    const dayGrace = Number(dayShift?.grace_period_minutes || 0) || companyGraceMins || 15;
 
                     if (attMap[dateKey]) {
-                        const rec = { ...attMap[dateKey], isLeaveDay: false, worksiteName: rosterDay?.worksite?.name || attMap[dateKey].notes || null };
-                        if (leaveMatch && (rec.status === 'Absent' || !rec.check_in)) {
-                            rec.status = leaveMatch.type || 'On Leave';
-                            rec.isLeaveDay = true;
+                        const rawRec = attMap[dateKey];
+                        const isLeaveDay = Boolean(leaveMatch && (rawRec.status === 'Absent' || !rawRec.check_in));
+                        const resolved = resolveEffectiveAttendanceState({
+                            record: rawRec,
+                            mpReq: mpForDay,
+                            dateStr: dateKey,
+                            isOffDay: isWeekend,
+                            isHoliday,
+                            isLeaveDay,
+                            shiftStartTime: dayShift?.start_time || '08:00:00',
+                            graceMinutes: dayGrace,
+                            isOvernight: Boolean(dayShift?.is_overnight),
+                            saturdayShortDayEnabled: satShortEnabled,
+                            saturdayStartTime: satStartTime,
+                        });
+                        const rec: any = {
+                            ...rawRec,
+                            status: isLeaveDay ? (leaveMatch.type || 'On Leave') : resolved.status,
+                            check_in: resolved.checkIn,
+                            check_out: resolved.checkOut,
+                            late_minutes: resolved.lateMinutes,
+                            clearedByApproval: resolved.clearedByApproval,
+                            approvedDetailText: resolved.approvedDetailText,
+                            isSaturdayShortDay: resolved.isSaturdayShortDay,
+                            isLeaveDay,
+                            worksiteName: rosterDay?.worksite?.name || rawRec.notes || null,
+                        };
+                        if (isLeaveDay) {
                             rec.notes = rec.notes ? `${rec.notes} (Approved: ${leaveMatch.reason || leaveMatch.type})` : `Approved: ${leaveMatch.reason || leaveMatch.type}`;
                         }
                         allDaysRecords.push(rec);
                     } else {
-                        const isHoliday = holidaysMap[dateKey];
-                        const isWeekend = effectiveOffDays.includes(dayOfWeek);
                         const isFuture = dateKey > todayStr;
 
                         let status = 'Absent';
@@ -1982,9 +2021,12 @@ export const ESSP: React.FC = () => {
                             status = leaveMatch.type || 'On Leave';
                             notes = `Approved: ${leaveMatch.reason || leaveMatch.type}`;
                             isLeaveDay = true;
+                        } else if (mpForDay?.status === 'Approved') {
+                            status = 'Present';
+                            notes = rosterDay?.worksite?.name || mpForDay.reason || 'Approved Missed Punch';
                         } else if (isHoliday) {
                             status = 'Holiday';
-                            notes = isHoliday;
+                            notes = holidaysMap[dateKey];
                         } else if (isWeekend) {
                             status = 'Weekend';
                             notes = 'Weekly Off';
@@ -1993,17 +2035,34 @@ export const ESSP: React.FC = () => {
                             notes = rosterDay?.shift?.name ? `Shift: ${rosterDay.shift.name}` : 'Upcoming';
                         }
 
+                        const resolved = resolveEffectiveAttendanceState({
+                            record: { status, late_minutes: 0 },
+                            mpReq: mpForDay,
+                            dateStr: dateKey,
+                            isOffDay: isWeekend,
+                            isHoliday,
+                            isLeaveDay,
+                            shiftStartTime: dayShift?.start_time || '08:00:00',
+                            graceMinutes: dayGrace,
+                            isOvernight: Boolean(dayShift?.is_overnight),
+                            saturdayShortDayEnabled: satShortEnabled,
+                            saturdayStartTime: satStartTime,
+                        });
+
                         allDaysRecords.push({
                             id: `auto_${dateKey}`,
                             date: dateKey,
-                            check_in: null,
-                            check_out: null,
+                            check_in: resolved.checkIn,
+                            check_out: resolved.checkOut,
                             total_hours: 0,
                             ot_hours: 0,
                             status,
                             isLeaveDay,
+                            clearedByApproval: resolved.clearedByApproval,
+                            approvedDetailText: resolved.approvedDetailText,
+                            isSaturdayShortDay: resolved.isSaturdayShortDay,
                             worksiteName: rosterDay?.worksite?.name || null,
-                            late_minutes: 0,
+                            late_minutes: resolved.lateMinutes,
                             notes
                         });
                     }
@@ -2040,20 +2099,28 @@ export const ESSP: React.FC = () => {
         };
 
         const fetchMissedRequests = async () => {
+            if (!filterDate || !/^\d{4}-(0[1-9]|1[0-2])$/.test(filterDate)) return;
+            const [y, m] = filterDate.split('-').map(Number);
+            const lastDay = new Date(y, m, 0).getDate();
             const { data } = await (supabase as any).from('missed_punch_requests')
                 .select('*')
                 .eq('employee_id', currentEmployee.id)
-                .order('created_at', { ascending: false })
-                .limit(10);
+                .gte('request_date', `${filterDate}-01`)
+                .lte('request_date', `${filterDate}-${String(lastDay).padStart(2, '0')}`)
+                .order('request_date', { ascending: false });
             if (data) setMissedRequests(data);
         };
 
         const fetchOTRequests = async () => {
+            if (!filterDate || !/^\d{4}-(0[1-9]|1[0-2])$/.test(filterDate)) return;
+            const [y, m] = filterDate.split('-').map(Number);
+            const lastDay = new Date(y, m, 0).getDate();
             const { data } = await (supabase as any).from('overtime_requests')
                 .select('*')
                 .eq('employee_id', currentEmployee.id)
-                .order('created_at', { ascending: false })
-                .limit(10);
+                .gte('request_date', `${filterDate}-01`)
+                .lte('request_date', `${filterDate}-${String(lastDay).padStart(2, '0')}`)
+                .order('request_date', { ascending: false });
             if (data) setOtRequests(data);
         };
 
@@ -2369,20 +2436,32 @@ export const ESSP: React.FC = () => {
                                             {new Date(record.date).toLocaleDateString('en-US', { weekday: 'short', day: 'numeric', month: 'short' })}
                                         </td>
                                         <td className="p-5 whitespace-nowrap">
-                                            <span className={`px-3 py-1 rounded-lg text-xs font-bold uppercase tracking-wide ${
-                                                record.status === 'Present' ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400' :
-                                                record.status === 'Absent' ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/30 dark:text-rose-400' :
-                                                record.status === 'Half Day' ? 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400' :
-                                                record.status?.toLowerCase().includes('sick') ? 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400 border border-purple-200' :
-                                                record.status?.toLowerCase().includes('annual') ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400 border border-blue-200' :
-                                                record.isLeaveDay || record.status?.toLowerCase().includes('leave') || record.status?.toLowerCase().includes('casual') || record.status?.toLowerCase().includes('personal') ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-400 border border-indigo-200' :
-                                                record.status === 'Weekend' ? 'bg-slate-100 text-slate-600 dark:bg-zinc-800 dark:text-slate-400' :
-                                                record.status === 'Holiday' ? 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400' :
-                                                record.status === 'Scheduled' ? 'bg-sky-100 text-sky-700 dark:bg-sky-900/30 dark:text-sky-400' :
-                                                'bg-slate-100 text-slate-700 dark:bg-zinc-800 dark:text-slate-300'
-                                            }`}>
-                                                {record.status}
-                                            </span>
+                                            <div className="flex flex-wrap items-center gap-1.5">
+                                                <span className={`px-3 py-1 rounded-lg text-xs font-bold uppercase tracking-wide ${
+                                                    record.status === 'Present' ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400' :
+                                                    record.status === 'Absent' ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/30 dark:text-rose-400' :
+                                                    record.status === 'Half Day' ? 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400' :
+                                                    record.status?.toLowerCase().includes('sick') ? 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400 border border-purple-200' :
+                                                    record.status?.toLowerCase().includes('annual') ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400 border border-blue-200' :
+                                                    record.isLeaveDay || record.status?.toLowerCase().includes('leave') || record.status?.toLowerCase().includes('casual') || record.status?.toLowerCase().includes('personal') ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-400 border border-indigo-200' :
+                                                    record.status === 'Weekend' ? 'bg-slate-100 text-slate-600 dark:bg-zinc-800 dark:text-slate-400' :
+                                                    record.status === 'Holiday' ? 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400' :
+                                                    record.status === 'Scheduled' ? 'bg-sky-100 text-sky-700 dark:bg-sky-900/30 dark:text-sky-400' :
+                                                    'bg-slate-100 text-slate-700 dark:bg-zinc-800 dark:text-slate-300'
+                                                }`}>
+                                                    {record.status}
+                                                </span>
+                                                {(record.late_minutes || 0) > 0 && (
+                                                    <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300">
+                                                        Late {record.late_minutes}m
+                                                    </span>
+                                                )}
+                                                {record.isSaturdayShortDay && (
+                                                    <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-slate-100 text-slate-500 dark:bg-zinc-800 dark:text-slate-400" title="Saturday schedule: 09:00 AM - 01:00 PM (4h)">
+                                                        Sat 9-1
+                                                    </span>
+                                                )}
+                                            </div>
                                         </td>
                                         <td className="p-5 font-mono text-sm text-slate-600 dark:text-slate-400 whitespace-nowrap">{fmtTime(record.check_in)}</td>
                                         <td className="p-5 font-mono text-sm text-slate-600 dark:text-slate-400 whitespace-nowrap">{fmtTime(record.check_out)}</td>
@@ -2399,9 +2478,15 @@ export const ESSP: React.FC = () => {
                                                         requestDate: record.date,
                                                         rawEntity: mpReq,
                                                     })}
-                                                    className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border hover:opacity-80 cursor-pointer ${approvalBadgeClass(appSt)}`}
+                                                    className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border hover:opacity-80 cursor-pointer inline-flex flex-col items-start gap-0.5 ${approvalBadgeClass(appSt)}`}
+                                                    title={mpReq.reason || 'Click to view approval details'}
                                                 >
-                                                    {appSt}
+                                                    <span>{appSt}</span>
+                                                    {record.approvedDetailText && (
+                                                        <span className="text-[9px] font-medium opacity-85">
+                                                            {record.approvedDetailText}{mpReq.reason ? ` • ${String(mpReq.reason).slice(0, 22)}${String(mpReq.reason).length > 22 ? '…' : ''}` : ''}
+                                                        </span>
+                                                    )}
                                                 </button>
                                             ) : <span className="text-xs text-slate-400">—</span>}
                                         </td>

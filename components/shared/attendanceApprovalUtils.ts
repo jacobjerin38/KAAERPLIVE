@@ -118,7 +118,150 @@ export interface LevelMatrixRow {
     levelLabel: string;
     approverId?: string | null;
     approverName: string;
-    status: 'Approved' | 'Pending' | 'Rejected' | 'Returned for Correction' | 'Cancelled' | 'Not Reached';
+    status: 'Approved' | 'Rejected' | 'Returned for Correction' | 'Pending' | 'Not Reached' | 'Cancelled';
     actedAt?: string | null;
+    remarks?: string | null;
     comment?: string | null;
 }
+
+const parseHmsSeconds = (hms?: string | null, fallback = '08:00:00'): number => {
+    const raw = (hms || fallback).trim().slice(0, 8);
+    const parts = raw.split(':').map((n) => parseInt(n, 10) || 0);
+    const h = parts[0] || 0;
+    const m = parts[1] || 0;
+    const s = parts[2] || 0;
+    return h * 3600 + m * 60 + s;
+};
+
+const getQatarSecondsOfDay = (isoOrTime?: string | null): number | null => {
+    if (!isoOrTime) return null;
+    try {
+        const dt = new Date(isoOrTime);
+        if (!isNaN(dt.getTime())) {
+            const qatarHms = new Intl.DateTimeFormat('en-GB', {
+                timeZone: 'Asia/Qatar',
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+                hour12: false,
+            }).format(dt);
+            return parseHmsSeconds(qatarHms);
+        }
+        if (isoOrTime.includes(':')) {
+            return parseHmsSeconds(isoOrTime);
+        }
+    } catch {
+        // ignore parse errors
+    }
+    return null;
+};
+
+export const formatQatarTimeShort = (isoOrTime?: string | null): string => {
+    if (!isoOrTime) return '';
+    try {
+        const dt = new Date(isoOrTime);
+        if (!isNaN(dt.getTime())) {
+            return dt.toLocaleTimeString('en-US', {
+                timeZone: 'Asia/Qatar',
+                hour: '2-digit',
+                minute: '2-digit',
+            });
+        }
+    } catch {
+        // ignore
+    }
+    return '';
+};
+
+export interface EffectiveAttendanceState {
+    status: string;
+    checkIn: string | null;
+    checkOut: string | null;
+    lateMinutes: number;
+    clearedByApproval: boolean;
+    isSaturdayShortDay: boolean;
+    approvedDetailText: string | null;
+}
+
+/**
+ * Synchronizes raw attendance state with approved missed-punch requests,
+ * Saturday short-day schedule (e.g. 09:00-13:00), and company grace minutes.
+ */
+export const resolveEffectiveAttendanceState = (opts: {
+    record?: any | null;
+    mpReq?: any | null;
+    dateStr: string;
+    isOffDay?: boolean;
+    isHoliday?: boolean;
+    isLeaveDay?: boolean;
+    shiftStartTime?: string | null;
+    graceMinutes?: number | null;
+    isOvernight?: boolean;
+    saturdayShortDayEnabled?: boolean;
+    saturdayStartTime?: string | null;
+}): EffectiveAttendanceState => {
+    const rec = opts.record || null;
+    const mpReq = opts.mpReq || null;
+    const mpApproved = mpReq?.status === 'Approved';
+    const mpType = String(mpReq?.punch_type || '').toLowerCase();
+
+    const checkIn = rec?.check_in || (mpApproved && mpType === 'check_in' ? mpReq?.requested_time || null : null);
+    const checkOut = rec?.check_out || (mpApproved && mpType === 'check_out' ? mpReq?.requested_time || null : null);
+
+    let status = rec?.status || (checkIn && !checkOut ? 'Missing Punch' : 'Absent');
+    const lowerStatus = String(status).toLowerCase();
+
+    if (
+        mpApproved &&
+        !opts.isLeaveDay &&
+        (lowerStatus === 'absent' ||
+            lowerStatus === 'missing punch' ||
+            lowerStatus === 'no punch logged' ||
+            lowerStatus === 'not marked' ||
+            lowerStatus === '')
+    ) {
+        status = 'Present';
+    }
+
+    const dow = new Date(`${opts.dateStr}T12:00:00Z`).getUTCDay();
+    const isSaturdayShortDay = Boolean(
+        opts.saturdayShortDayEnabled &&
+            dow === 6 &&
+            !opts.isOffDay &&
+            !opts.isHoliday &&
+            !opts.isLeaveDay &&
+            !opts.isOvernight
+    );
+
+    let lateMinutes = Number(rec?.late_minutes || 0);
+    if (mpApproved || opts.isOffDay || opts.isHoliday || opts.isLeaveDay) {
+        lateMinutes = 0;
+    } else if (checkIn) {
+        const checkInSec = getQatarSecondsOfDay(checkIn);
+        const startHms = isSaturdayShortDay
+            ? opts.saturdayStartTime || '09:00:00'
+            : opts.shiftStartTime || '08:00:00';
+        const startSec = parseHmsSeconds(startHms);
+        const graceSec = (Number(opts.graceMinutes) > 0 ? Number(opts.graceMinutes) : 15) * 60;
+        if (checkInSec !== null) {
+            lateMinutes = checkInSec > startSec + graceSec ? Math.max(0, Math.floor((checkInSec - startSec) / 60)) : 0;
+        }
+    }
+
+    let approvedDetailText: string | null = null;
+    if (mpApproved) {
+        const label = mpType === 'check_out' ? 'Out' : 'In';
+        const t = formatQatarTimeShort(mpReq?.requested_time);
+        approvedDetailText = t ? `${label} ${t}` : `${label} Approved`;
+    }
+
+    return {
+        status,
+        checkIn,
+        checkOut,
+        lateMinutes,
+        clearedByApproval: mpApproved,
+        isSaturdayShortDay,
+        approvedDetailText,
+    };
+};

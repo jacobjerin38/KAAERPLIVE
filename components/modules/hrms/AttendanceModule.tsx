@@ -17,6 +17,7 @@ import {
     mapAttendanceApplicationStatus,
     mapOvertimeApprovalStatus,
     resolveClientWorksite,
+    resolveEffectiveAttendanceState,
 } from '../../shared/attendanceApprovalUtils';
 
 type SubTab = 'OVERVIEW' | 'DAILY' | 'MONTHLY' | 'MISSED_PUNCH' | 'SHIFTS' | 'DUTY_ROSTER' | 'LOCATION_MAPPING' | 'OUTDOOR_REPORT' | 'SETTINGS' | 'REPORTS';
@@ -370,16 +371,22 @@ export const DailyTab: React.FC<{ employees: Employee[]; companyId: string }> = 
     const [workflowMap, setWorkflowMap] = useState<Record<string, any>>({});
     const [empNameMap, setEmpNameMap] = useState<Record<string, string>>({});
     const [drawerTarget, setDrawerTarget] = useState<ApprovalDetailsTarget | null>(null);
+    const [attPolicyConfig, setAttPolicyConfig] = useState<{
+        satEnabled: boolean;
+        satStart: string;
+        satEnd: string;
+        graceMins: number;
+    }>({ satEnabled: false, satStart: '09:00:00', satEnd: '13:00:00', graceMins: 15 });
 
     const fetchDaily = useCallback(async () => {
         if (!companyId) return;
         setLoading(true);
 
-        const [attRes, rosterRes, locRes, geoRes, mpRes, otRes] = await Promise.all([
+        const [attRes, rosterRes, locRes, geoRes, mpRes, otRes, orgAttRes, attSetRes] = await Promise.all([
             supabase.from('attendance').select('*').eq('company_id', companyId).eq('date', selectedDate),
             supabase
                 .from('duty_roster')
-                .select('*, shift:org_shift_timings(name, start_time, end_time), worksite:locations!worksite_id(id, name)')
+                .select('*, shift:org_shift_timings(name, start_time, end_time, grace_period_minutes, is_overnight), worksite:locations!worksite_id(id, name)')
                 .eq('company_id', companyId)
                 .eq('date', selectedDate),
             supabase.from('locations').select('id, name').eq('company_id', companyId).order('name'),
@@ -399,7 +406,24 @@ export const DailyTab: React.FC<{ employees: Employee[]; companyId: string }> = 
                 .eq('company_id', companyId)
                 .eq('request_date', selectedDate)
                 .order('created_at', { ascending: false }),
+            (supabase as any)
+                .from('org_attendance_settings')
+                .select('saturday_short_day_enabled, saturday_start_time, saturday_end_time')
+                .eq('company_id', companyId)
+                .maybeSingle(),
+            (supabase as any)
+                .from('attendance_settings')
+                .select('grace_minutes_late')
+                .eq('company_id', companyId)
+                .maybeSingle(),
         ]);
+
+        setAttPolicyConfig({
+            satEnabled: Boolean(orgAttRes.data?.saturday_short_day_enabled),
+            satStart: orgAttRes.data?.saturday_start_time || '09:00:00',
+            satEnd: orgAttRes.data?.saturday_end_time || '13:00:00',
+            graceMins: Number(attSetRes.data?.grace_minutes_late ?? 15),
+        });
 
         const recs = attRes.data || [];
         setRecords(recs);
@@ -512,14 +536,43 @@ export const DailyTab: React.FC<{ employees: Employee[]; companyId: string }> = 
                         ? empNameMap[activeWf.assigned_to_user_id] || 'Assigned Approver'
                         : '—';
 
-                const attendanceStatus =
+                const rawAttendanceStatus =
                     rec?.status ||
                     (rec?.check_in && !rec?.check_out ? 'Missing Punch' : 'Not Marked');
 
+                const resolvedDaily = resolveEffectiveAttendanceState({
+                    record: rec ? { ...rec, status: rawAttendanceStatus } : { status: rawAttendanceStatus },
+                    mpReq,
+                    dateStr: selectedDate,
+                    shiftStartTime: roster?.shift?.start_time || '08:00:00',
+                    graceMinutes: Number(roster?.shift?.grace_period_minutes || 0) || attPolicyConfig.graceMins,
+                    isOvernight: Boolean(roster?.shift?.is_overnight),
+                    saturdayShortDayEnabled: attPolicyConfig.satEnabled,
+                    saturdayStartTime: attPolicyConfig.satStart,
+                });
+
+                const effectiveRec = rec
+                    ? {
+                          ...rec,
+                          check_in: resolvedDaily.checkIn,
+                          check_out: resolvedDaily.checkOut,
+                          late_minutes: resolvedDaily.lateMinutes,
+                      }
+                    : resolvedDaily.checkIn || resolvedDaily.checkOut
+                    ? {
+                          check_in: resolvedDaily.checkIn,
+                          check_out: resolvedDaily.checkOut,
+                          late_minutes: resolvedDaily.lateMinutes,
+                          total_hours: 0,
+                      }
+                    : null;
+
                 return {
                     ...emp,
-                    attendance: rec || null,
-                    currentStatus: attendanceStatus,
+                    attendance: effectiveRec,
+                    currentStatus: resolvedDaily.status,
+                    approvedDetailText: resolvedDaily.approvedDetailText,
+                    isSaturdayShortDay: resolvedDaily.isSaturdayShortDay,
                     roster,
                     worksite,
                     mpReq,
@@ -535,7 +588,7 @@ export const DailyTab: React.FC<{ employees: Employee[]; companyId: string }> = 
                 };
             })
             .filter((row) => worksiteFilter === 'ALL' || row.worksite === worksiteFilter);
-    }, [employees, records, search, worksiteFilter, rosterMap, locNameById, empGeofenceMap, mpMap, otMap, workflowMap, empNameMap]);
+    }, [employees, records, search, worksiteFilter, rosterMap, locNameById, empGeofenceMap, mpMap, otMap, workflowMap, empNameMap, selectedDate, attPolicyConfig]);
 
     const worksiteOptions = useMemo(() => {
         const set = new Set<string>();
@@ -969,7 +1022,11 @@ export const DailyTab: React.FC<{ employees: Employee[]; companyId: string }> = 
                                     )}
                                     {visibleCols.scheduledTimes && (
                                         <td className="px-3 py-3 text-xs font-mono text-slate-500 whitespace-nowrap">
-                                            {emp.roster?.shift ? `${emp.roster.shift.start_time?.slice(0, 5)} - ${emp.roster.shift.end_time?.slice(0, 5)}` : '—'}
+                                            {emp.isSaturdayShortDay
+                                                ? `${attPolicyConfig.satStart.slice(0, 5)} - ${attPolicyConfig.satEnd.slice(0, 5)}`
+                                                : emp.roster?.shift
+                                                ? `${emp.roster.shift.start_time?.slice(0, 5)} - ${emp.roster.shift.end_time?.slice(0, 5)}`
+                                                : '—'}
                                         </td>
                                     )}
                                     {visibleCols.actualIn && (
@@ -1020,10 +1077,13 @@ export const DailyTab: React.FC<{ employees: Employee[]; companyId: string }> = 
                                                             rawEntity: emp.mpReq,
                                                         })
                                                     }
-                                                    className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border hover:opacity-80 transition-opacity cursor-pointer ${approvalBadgeClass(emp.appApprovalStatus)}`}
+                                                    className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border hover:opacity-80 transition-opacity cursor-pointer inline-flex flex-col items-start gap-0.5 ${approvalBadgeClass(emp.appApprovalStatus)}`}
                                                     title="Click to view application & workflow details"
                                                 >
-                                                    {emp.appApprovalStatus}
+                                                    <span>{emp.appApprovalStatus}</span>
+                                                    {emp.approvedDetailText && (
+                                                        <span className="text-[9px] font-medium opacity-85">{emp.approvedDetailText}</span>
+                                                    )}
                                                 </button>
                                             ) : (
                                                 <span className="px-2 py-0.5 rounded-lg text-[10px] font-semibold bg-slate-50 text-slate-400 border border-slate-200 dark:bg-zinc-800/40 dark:border-zinc-800">
@@ -1378,14 +1438,24 @@ export const MonthlyTab: React.FC<{ employees: Employee[]; companyId: string; co
     }, [currentMonth, records, effectiveOffDays]);
 
     const monthStats = useMemo(() => {
-        const present = records.filter(r => r.status === 'Present').length;
-        const absent = records.filter(r => r.status === 'Absent').length;
-        const half = records.filter(r => r.status === 'Half Day').length;
-        const leave = records.filter(r => r.status === 'On Leave').length;
-        const totalHours = records.reduce((sum, r) => sum + (r.total_hours || 0), 0);
-        const processed = records.filter(r => r.is_processed).length;
-        return { present, absent, half, leave, totalHours: totalHours.toFixed(1), processed, total: records.length };
-    }, [records]);
+        const resolvedRows = records.map((r) => {
+            const mp = mpByDate[r.date];
+            if (mp?.status === 'Approved' && (r.status === 'Absent' || r.status === 'Missing Punch')) {
+                return { ...r, status: 'Present' };
+            }
+            return r;
+        });
+        const extraApprovedDates = Object.keys(mpByDate).filter(
+            (dt) => mpByDate[dt]?.status === 'Approved' && !records.some((r) => r.date === dt)
+        ).length;
+        const present = resolvedRows.filter(r => r.status === 'Present').length + extraApprovedDates;
+        const absent = resolvedRows.filter(r => r.status === 'Absent').length;
+        const half = resolvedRows.filter(r => r.status === 'Half Day').length;
+        const leave = resolvedRows.filter(r => r.status === 'On Leave').length;
+        const totalHours = resolvedRows.reduce((sum, r) => sum + (r.total_hours || 0), 0);
+        const processed = resolvedRows.filter(r => r.is_processed).length;
+        return { present, absent, half, leave, totalHours: totalHours.toFixed(1), processed, total: resolvedRows.length + extraApprovedDates };
+    }, [records, mpByDate]);
 
     const prevMonth = () => {
         const [y, m] = currentMonth.split('-').map(Number);
@@ -1862,7 +1932,13 @@ export const MonthlyTab: React.FC<{ employees: Employee[]; companyId: string; co
                                             const otReq = otByDate[dateStr];
                                             if (!rec && !mpReq && !otReq) return null;
 
-                                            const st = rec?.status || (dayData.isOffDay ? 'Weekend' : 'Not Marked');
+                                            const resolvedRow = resolveEffectiveAttendanceState({
+                                                record: rec,
+                                                mpReq,
+                                                dateStr,
+                                                isOffDay: dayData.isOffDay,
+                                            });
+                                            const st = rec || mpReq ? resolvedRow.status : (dayData.isOffDay ? 'Weekend' : 'Not Marked');
                                             const appSt = mapAttendanceApplicationStatus(mpReq, mpReq ? wfByEntityId[mpReq.id] : null);
                                             const rawOt = Number(rec?.ot_hours || otReq?.ot_hours || 0);
                                             const appOt = otReq?.status === 'Approved' ? Number(otReq.approved_hours ?? otReq.ot_hours ?? 0) : 0;
@@ -1874,7 +1950,7 @@ export const MonthlyTab: React.FC<{ employees: Employee[]; companyId: string; co
                                                     <td className="px-3 py-2 font-mono font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap">{dateStr}</td>
                                                     <td className="px-3 py-2 text-slate-600 dark:text-slate-300 whitespace-nowrap">{worksite}</td>
                                                     <td className="px-3 py-2 font-mono text-slate-500 whitespace-nowrap">
-                                                        {formatTime(rec?.check_in || null)} - {formatTime(rec?.check_out || null)}
+                                                        {formatTime(resolvedRow.checkIn)} - {formatTime(resolvedRow.checkOut)}
                                                     </td>
                                                     <td className="px-3 py-2 font-bold text-slate-800 dark:text-white">{rec?.total_hours ? `${rec.total_hours}h` : '—'}</td>
                                                     <td className="px-3 py-2 whitespace-nowrap">
@@ -1893,9 +1969,12 @@ export const MonthlyTab: React.FC<{ employees: Employee[]; companyId: string; co
                                                                     requestDate: dateStr,
                                                                     rawEntity: mpReq,
                                                                 })}
-                                                                className={`px-2 py-0.5 rounded text-[10px] font-bold border hover:opacity-80 cursor-pointer ${approvalBadgeClass(appSt)}`}
+                                                                className={`px-2 py-0.5 rounded text-[10px] font-bold border hover:opacity-80 cursor-pointer inline-flex flex-col items-start gap-0.5 ${approvalBadgeClass(appSt)}`}
                                                             >
-                                                                {appSt}
+                                                                <span>{appSt}</span>
+                                                                {resolvedRow.approvedDetailText && (
+                                                                    <span className="text-[9px] font-medium opacity-85">{resolvedRow.approvedDetailText}</span>
+                                                                )}
                                                             </button>
                                                         ) : (
                                                             <span className="text-slate-400">Not Applicable</span>

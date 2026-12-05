@@ -279,11 +279,15 @@ const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Frid
 const DAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
 const AttendanceSettingsView = () => {
-    const [offDays, setOffDays] = useState<number[]>([5, 6]); // Default Fri+Sat
+    const [offDays, setOffDays] = useState<number[]>([5]); // Default Fri
+    const [satShortEnabled, setSatShortEnabled] = useState<boolean>(true);
+    const [satStartTime, setSatStartTime] = useState<string>('09:00');
+    const [satEndTime, setSatEndTime] = useState<string>('13:00');
+    const [satHours, setSatHours] = useState<number>(4);
     const [loading, setLoading] = useState(false);
     const [saving, setSaving] = useState(false);
     const [hasRecord, setHasRecord] = useState(false);
-    const { currentCompanyId } = useAuth();
+    const { currentCompanyId, canEdit } = useAuth();
 
     useEffect(() => {
         if (currentCompanyId) fetchSettings();
@@ -295,25 +299,40 @@ const AttendanceSettingsView = () => {
             const { data } = await (supabase as any).from('org_attendance_settings').select('*').eq('company_id', currentCompanyId).maybeSingle();
             if (data) {
                 setHasRecord(true);
-                const parsed = (data.default_weekly_off_days || '5,6').split(',').map(Number).filter((n: number) => !isNaN(n));
+                const parsed = (data.default_weekly_off_days || '5').split(',').map(Number).filter((n: number) => !isNaN(n));
                 setOffDays(parsed);
+                setSatShortEnabled(Boolean(data.saturday_short_day_enabled));
+                setSatStartTime(data.saturday_start_time ? String(data.saturday_start_time).slice(0, 5) : '09:00');
+                setSatEndTime(data.saturday_end_time ? String(data.saturday_end_time).slice(0, 5) : '13:00');
+                setSatHours(Number(data.saturday_working_hours ?? 4));
             } else {
                 setHasRecord(false);
-                setOffDays([5, 6]);
+                setOffDays([5]);
+                setSatShortEnabled(false);
+                setSatStartTime('09:00');
+                setSatEndTime('13:00');
+                setSatHours(4);
             }
         }
         setLoading(false);
     };
 
     const toggleDay = (day: number) => {
+        if (!canEdit) return;
         setOffDays(prev => prev.includes(day) ? prev.filter(d => d !== day) : [...prev, day].sort());
     };
 
     const handleSave = async () => {
+        if (!canEdit) return;
         setSaving(true);
         const payload = {
             company_id: currentCompanyId,
-            default_weekly_off_days: offDays.join(',')
+            default_weekly_off_days: offDays.join(','),
+            saturday_short_day_enabled: satShortEnabled,
+            saturday_start_time: `${satStartTime}:00`,
+            saturday_end_time: `${satEndTime}:00`,
+            saturday_working_hours: Number(satHours || 4),
+            updated_at: new Date().toISOString(),
         };
         const { error } = await (supabase as any).from('org_attendance_settings').upsert([payload], { onConflict: 'company_id' });
         if (error) alert('Error saving: ' + error.message);
@@ -366,6 +385,68 @@ const AttendanceSettingsView = () => {
                     </p>
                 </div>
 
+                {/* Saturday Working Schedule (Short Day) */}
+                <div className="pt-6 border-t border-slate-100 dark:border-zinc-800 space-y-4">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div>
+                            <h3 className="text-lg font-bold text-slate-800 dark:text-white">Saturday Working Hours</h3>
+                            <p className="text-sm text-slate-500">
+                                Configure reduced Saturday working hours (e.g., 9:00 AM to 1:00 PM — 4 hours) so Saturday check-ins at 9:00 AM are not flagged late or under-hours.
+                            </p>
+                        </div>
+                        <label className="flex items-center gap-2.5 cursor-pointer bg-slate-50 dark:bg-zinc-800 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-zinc-700 shrink-0">
+                            <input
+                                type="checkbox"
+                                disabled={!canEdit}
+                                checked={satShortEnabled}
+                                onChange={(e) => setSatShortEnabled(e.target.checked)}
+                                className="w-4 h-4 accent-indigo-600"
+                            />
+                            <span className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                                {satShortEnabled ? 'Saturday Schedule Enabled' : 'Disabled'}
+                            </span>
+                        </label>
+                    </div>
+
+                    {satShortEnabled && (
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-4 rounded-2xl bg-slate-50 dark:bg-zinc-800/50 border border-slate-200 dark:border-zinc-700">
+                            <div>
+                                <label className="block text-xs font-bold text-slate-500 uppercase mb-1.5">Saturday Start Time</label>
+                                <input
+                                    type="time"
+                                    disabled={!canEdit}
+                                    value={satStartTime}
+                                    onChange={(e) => setSatStartTime(e.target.value)}
+                                    className="w-full px-3.5 py-2 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-sm font-mono"
+                                />
+                            </div>
+                            <div>
+                                <label className="block text-xs font-bold text-slate-500 uppercase mb-1.5">Saturday End Time</label>
+                                <input
+                                    type="time"
+                                    disabled={!canEdit}
+                                    value={satEndTime}
+                                    onChange={(e) => setSatEndTime(e.target.value)}
+                                    className="w-full px-3.5 py-2 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-sm font-mono"
+                                />
+                            </div>
+                            <div>
+                                <label className="block text-xs font-bold text-slate-500 uppercase mb-1.5">Expected Working Hours</label>
+                                <input
+                                    type="number"
+                                    step="0.5"
+                                    min="1"
+                                    max="12"
+                                    disabled={!canEdit}
+                                    value={satHours}
+                                    onChange={(e) => setSatHours(Number(e.target.value || 4))}
+                                    className="w-full px-3.5 py-2 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-sm font-mono"
+                                />
+                            </div>
+                        </div>
+                    )}
+                </div>
+
                 {/* Info Box */}
                 <div className="p-4 bg-indigo-50 dark:bg-indigo-900/20 rounded-xl border border-indigo-100 dark:border-indigo-800">
                     <h4 className="font-bold text-slate-800 dark:text-white text-sm mb-2">Off-Day Priority</h4>
@@ -376,12 +457,14 @@ const AttendanceSettingsView = () => {
                     </ol>
                 </div>
 
-                <div className="pt-4 border-t border-slate-100 dark:border-zinc-800 flex justify-end">
-                    <button onClick={handleSave} disabled={saving} className="px-8 py-4 bg-indigo-600 hover:bg-indigo-700 text-white rounded-2xl font-bold flex items-center gap-2 transition-all active:scale-95 shadow-lg shadow-indigo-500/20">
-                        {saving ? <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin"></div> : <Save className="w-5 h-5" />}
-                        Save Settings
-                    </button>
-                </div>
+                {canEdit && (
+                    <div className="pt-4 border-t border-slate-100 dark:border-zinc-800 flex justify-end">
+                        <button onClick={handleSave} disabled={saving} className="px-8 py-4 bg-indigo-600 hover:bg-indigo-700 text-white rounded-2xl font-bold flex items-center gap-2 transition-all active:scale-95 shadow-lg shadow-indigo-500/20">
+                            {saving ? <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin"></div> : <Save className="w-5 h-5" />}
+                            Save Settings
+                        </button>
+                    </div>
+                )}
             </div>
         </div>
     );
