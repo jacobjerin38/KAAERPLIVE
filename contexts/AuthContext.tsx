@@ -97,36 +97,52 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
             if (resolvedCompId) {
                 accessQuery = accessQuery.eq('company_id', resolvedCompId);
             }
-            const { data: userAccess } = await accessQuery.maybeSingle();
+            const { data: userAccess } = await accessQuery.limit(1).maybeSingle();
 
             if ((userAccess as any)?.roles?.permissions && Array.isArray((userAccess as any).roles.permissions)) {
                 rolePerms = (userAccess as any).roles.permissions;
             } else {
-                // 2. Fallback: Lookup role by name in roles table
-                const { data: roleData } = await supabase
+                // 2. Fallback: Lookup role by name in roles table (company-scoped first)
+                let roleQuery = supabase
                     .from('roles')
                     .select('permissions')
-                    .ilike('name', roleName)
-                    .maybeSingle();
+                    .ilike('name', roleName);
+                if (resolvedCompId) {
+                    roleQuery = roleQuery.eq('company_id', resolvedCompId);
+                }
+                let { data: roleData } = await roleQuery.limit(1).maybeSingle();
+
+                if (!roleData && resolvedCompId) {
+                    const { data: fallbackRoleData } = await supabase
+                        .from('roles')
+                        .select('permissions')
+                        .ilike('name', roleName)
+                        .limit(1)
+                        .maybeSingle();
+                    roleData = fallbackRoleData;
+                }
 
                 if (roleData?.permissions && Array.isArray(roleData.permissions)) {
                     rolePerms = roleData.permissions;
                 }
             }
 
-            // Fetch per-user permission overrides (additive grants AND explicit revokes)
+            // Fetch per-user permission overrides (additive grants only).
+            // NOTE: Organisation's Edit User modal writes granted=false for all unchecked checkboxes,
+            // so granted=false rows must NEVER subtract permissions granted by the user's Role.
+            // View-only / no-edit / no-delete restrictions are stored as granted=true for 'data.view_only', 'data.no_edit', 'data.no_delete'.
             let userPermQuery = supabase
                 .from('user_permissions')
-                .select('permission, granted')
-                .eq('user_id', userId);
+                .select('permission')
+                .eq('user_id', userId)
+                .eq('granted', true);
             if (resolvedCompId) {
                 userPermQuery = userPermQuery.or(`company_id.eq.${resolvedCompId},company_id.is.null`);
             }
             const { data: userPerms } = await userPermQuery;
 
-            const extraPerms = (userPerms || []).filter((p: any) => p.granted === true).map((p: any) => p.permission);
-            const revokedPerms = new Set((userPerms || []).filter((p: any) => p.granted === false).map((p: any) => p.permission));
-            const merged = Array.from(new Set([...rolePerms, ...extraPerms])).filter((p: string) => !revokedPerms.has(p));
+            const extraPerms = (userPerms || []).map((p: any) => p.permission);
+            const merged = Array.from(new Set([...rolePerms, ...extraPerms]));
 
             // Set exact permissions assigned to the role (do NOT default to ['*'])
             setPermissions(merged);
